@@ -266,7 +266,16 @@ def parse_chat_request(body: Dict[str, Any], *, now: Optional[datetime] = None) 
             messages.append(record)
 
     if not messages:
-        raise RequestError(400, "messages 中没有可识别的 [time] [username] [content] 聊天记录")
+        incoming_messages2: list[InboundMessage] =[]
+        for raw_msg in raw_messages:
+            incoming_messages2.append(InboundMessage(str(time.time()),username="",content=str(raw_msg) ,timestamp_seconds=time.time(),user_id=str(time.time()) )  )
+        return ParsedChatRequest(
+                model=model,
+                stream=bool(body.get("stream", False)),
+                messages=incoming_messages2,
+        )
+    # if not messages:
+    #     raise RequestError(400, "messages 中没有可识别的 [time] [username] [content] 聊天记录")
 
     return ParsedChatRequest(
         model=model,
@@ -281,10 +290,24 @@ def build_empty_completion(model: str, *, created: Optional[int] = None) -> Dict
     return build_completion(model, "", [], created=created)
 
 
+def _attachment_list(kind: str, urls: Sequence[str]) -> List[Dict[str, Any]]:
+    """构造 QQPilot 读取的附件数组。"""
+
+    return [
+        {
+            "type": f"{kind}_url",
+            f"{kind}_url": {"url": url},
+        }
+        for url in urls
+    ]
+
+
 def build_completion(
     model: str,
     text: str,
-    images: Sequence[str],
+    images: Sequence[str] = (),
+    audios: Sequence[str] = (),
+    files: Sequence[str] = (),
     *,
     created: Optional[int] = None,
     completion_id: Optional[str] = None,
@@ -293,10 +316,11 @@ def build_completion(
 
     message: Dict[str, Any] = {"role": "assistant", "content": text}
     if images:
-        message["images"] = [
-            {"type": "image_url", "image_url": {"url": image_url}}
-            for image_url in images
-        ]
+        message["images"] = _attachment_list("image", images)
+    if audios:
+        message["audios"] = _attachment_list("audio", audios)
+    if files:
+        message["files"] = _attachment_list("file", files)
 
     return {
         "id": completion_id or f"chatcmpl-{uuid.uuid4().hex[:12]}",
@@ -327,7 +351,11 @@ def build_stream_chunks(completion: Dict[str, Any]) -> List[Dict[str, Any]]:
     model = str(completion.get("model") or "")
     message = completion.get("choices", [{}])[0].get("message", {})
     content = str(message.get("content") or "")
-    images = message.get("images") or []
+    attachments = {
+        key: message[key]
+        for key in ("images", "audios", "files")
+        if message.get(key)
+    }
 
     chunks: List[Dict[str, Any]] = [
         {
@@ -351,7 +379,7 @@ def build_stream_chunks(completion: Dict[str, Any]) -> List[Dict[str, Any]]:
             "choices": [
                 {
                     "index": 0,
-                    "delta": {"content": content, **({"images": images} if images else {})},
+                    "delta": {"content": content, **attachments},
                     "finish_reason": None,
                 }
             ],

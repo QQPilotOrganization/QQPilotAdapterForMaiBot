@@ -19,8 +19,11 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import select
+import shutil
 import socket
+import tempfile
 import threading
 import time
 import uuid
@@ -28,7 +31,14 @@ import uuid
 from maibot_sdk import Field, MaiBotPlugin, MessageGateway, PluginConfigBase
 
 from .conversation_store import Conversation, ConversationStore
-from .media import parse_data_url, resolve_image_extension, split_images, to_data_url
+from .helpers import HelperRunner
+from .media import (
+    mime_from_name,
+    parse_data_url,
+    resolve_attachment_extension,
+    split_images,
+    to_data_url,
+)
 from .protocol import (
     PLATFORM,
     REPLY_SEPARATOR,
@@ -43,7 +53,7 @@ from .protocol import (
 )
 
 GATEWAY_NAME = "qqpilot_gateway"
-PLUGIN_VERSION = "2.3.0"
+PLUGIN_VERSION = "3.1.0"
 LOGGER_NAME = "plugin.com.na2cr2o7.qqpilot"
 
 
@@ -64,7 +74,7 @@ class PluginSectionConfig(PluginConfigBase):
         json_schema_extra={"label": "账号标识", "order": 1},
     )
     config_version: str = Field(
-        default="2.1.0",
+        default="3.1.0",
         description="当前配置结构版本。",
         json_schema_extra={"label": "配置版本", "order": 99, "hidden": True, "disabled": True},
     )
@@ -124,69 +134,81 @@ class ReplyConfig(PluginConfigBase):
     )
 
 
-class ImageConfig(PluginConfigBase):
-    """图片相关配置。"""
+class HelperConfig(PluginConfigBase):
+    """QQPilot 可选辅助程序配置。"""
 
-    __ui_label__ = "图片设置"
+    __ui_label__ = "QQPilot 辅助程序"
     __ui_order__ = 3
 
-    path: str = Field(
+    qqpilot_dir: str = Field(
         default="",
-        description="可选：把回复图片额外保存到磁盘的目录。绝对路径或相对插件数据目录的路径。",
-        json_schema_extra={"label": "图片保存目录", "order": 0},
+        description=(
+            "QQPilot 程序目录：Windows 指向 data 目录（含 get_chat_name*.exe 与 UploadFiles.exe），"
+            "Linux-Next 指向仓库根目录（含 scripts/）。留空则不使用辅助程序。"
+        ),
+        json_schema_extra={"label": "QQPilot 程序目录", "order": 0},
     )
-    save_to_disk: bool = Field(
-        default=False,
-        description="是否把回复图片额外保存到磁盘。现代 QQPilot 直接从响应 JSON 读取图片，通常无需开启。",
-        json_schema_extra={"label": "保存回复图片到磁盘", "order": 1},
+    use_get_chat_name: bool = Field(
+        default=True,
+        description="启用后用 get_chat_name / get_chat_name2 读取当前聊天标题；找不到或失败时回退到历史归类。",
+        json_schema_extra={"label": "读取聊天名称", "order": 1},
     )
-    delete_after_next_request: bool = Field(
-        default=False,
-        description="下一次请求时删除上一次因保存到磁盘而产生的图片。",
-        json_schema_extra={"label": "下次请求时删除旧图片", "order": 2},
+    use_upload_files: bool = Field(
+        default=True,
+        description="启用后用 UploadFiles 直接发送 MaiBot 回复中的文件；找不到或失败时回退到 ChatCompletion 的 files 字段。",
+        json_schema_extra={"label": "用 UploadFiles 上传文件", "order": 2},
     )
+    timeout_sec: float = Field(
+        default=90.0,
+        ge=1.0,
+        le=600.0,
+        description="单次 get_chat_name 或 UploadFiles 调用允许的最长等待时间。",
+        json_schema_extra={"label": "辅助程序超时 (秒)", "order": 3},
+    )
+
+
+class AttachmentConfig(PluginConfigBase):
+    """ChatCompletion 响应中的附件数量限制。"""
+
+    __ui_label__ = "回复附件"
+    __ui_order__ = 4
+
     max_reply_images: int = Field(
         default=9,
         ge=0,
         le=100,
         description="单个回复最多携带多少张图片，0 表示不限制。",
-        json_schema_extra={"label": "最多回复图片数", "order": 3},
+        json_schema_extra={"label": "最多回复图片数", "order": 0},
     )
-    ImagePath: str = Field(
+    max_reply_audios: int = Field(
+        default=3,
+        ge=0,
+        le=50,
+        description="单个回复最多携带多少条音频，0 表示不限制。",
+        json_schema_extra={"label": "最多回复音频数", "order": 1},
+    )
+    max_reply_files: int = Field(
+        default=9,
+        ge=0,
+        le=50,
+        description="单个回复最多携带多少个文件，0 表示不限制。已由 UploadFiles 成功发送的文件不占用该数量。",
+        json_schema_extra={"label": "最多回复文件数", "order": 2},
+    )
+    file_blob_dir: str = Field(
         default="",
-        description="旧版配置项，等价于“图片保存目录”，仅为兼容旧配置保留。",
-        json_schema_extra={"label": "旧版图片目录", "order": 90, "hidden": True, "disabled": True},
+        description=(
+            "MaiBot 文件服务的 blob 目录；留空时自动查找 MaiBot 实例的 data/files。"
+            "仅用于解析网关文件段里的 file_ref。"
+        ),
+        json_schema_extra={"label": "MaiBot 文件存储目录", "order": 3},
     )
-    deleteImageInTheNextRequest: bool = Field(
-        default=False,
-        description="旧版配置项，等价于“下次请求时删除旧图片”，仅为兼容旧配置保留。",
-        json_schema_extra={"label": "旧版删除图片", "order": 91, "hidden": True, "disabled": True},
-    )
-
-    @property
-    def resolved_path(self) -> str:
-        """兼容旧字段后的图片目录。"""
-
-        return (self.path or self.ImagePath or "").strip()
-
-    @property
-    def should_save(self) -> bool:
-        """是否应该把图片写盘。"""
-
-        return bool(self.save_to_disk or self.ImagePath)
-
-    @property
-    def should_delete(self) -> bool:
-        """是否应该在下一次请求时删除旧图片。"""
-
-        return bool(self.delete_after_next_request or self.deleteImageInTheNextRequest)
 
 
 class ConversationConfig(PluginConfigBase):
     """会话归类配置。"""
 
     __ui_label__ = "会话归类"
-    __ui_order__ = 4
+    __ui_order__ = 5
 
     single_user_as_private: bool = Field(
         default=True,
@@ -220,7 +242,7 @@ class DebugConfig(PluginConfigBase):
     """调试日志配置。"""
 
     __ui_label__ = "调试"
-    __ui_order__ = 5
+    __ui_order__ = 6
 
     log_requests: bool = Field(
         default=False,
@@ -235,7 +257,8 @@ class QQPilotConfig(PluginConfigBase):
     plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     reply: ReplyConfig = Field(default_factory=ReplyConfig)
-    image: ImageConfig = Field(default_factory=ImageConfig)
+    helper: HelperConfig = Field(default_factory=HelperConfig)
+    attachment: AttachmentConfig = Field(default_factory=AttachmentConfig)
     conversation: ConversationConfig = Field(default_factory=ConversationConfig)
     debug: DebugConfig = Field(default_factory=DebugConfig)
 
@@ -246,6 +269,18 @@ class ReplyPiece:
 
     text: str = ""
     images: List[str] = field(default_factory=list)
+    audios: List[str] = field(default_factory=list)
+    files: List[str] = field(default_factory=list)
+
+
+@dataclass
+class OutboundFile:
+    """MaiBot 文件回复，以及可选的本地路径和响应回退地址。"""
+
+    name: str = ""
+    url: str = ""
+    local_path: Optional[Path] = None
+    file_ref: str = ""
 
 
 class ReplyCollector:
@@ -257,17 +292,32 @@ class ReplyCollector:
         self._closed = False
         self._last_reply_at = 0.0
 
-    def add(self, text: str, images: Sequence[str]) -> None:
+    def add(
+        self,
+        text: str,
+        images: Sequence[str] = (),
+        audios: Sequence[str] = (),
+        files: Sequence[str] = (),
+    ) -> None:
         """追加一段回复。"""
 
         normalized_text = text or ""
         normalized_images = [image for image in images if image]
-        if not normalized_text and not normalized_images:
+        normalized_audios = [audio for audio in audios if audio]
+        normalized_files = [file for file in files if file]
+        if not normalized_text and not normalized_images and not normalized_audios and not normalized_files:
             return
         with self._condition:
             if self._closed:
                 return
-            self._pieces.append(ReplyPiece(text=normalized_text, images=normalized_images))
+            self._pieces.append(
+                ReplyPiece(
+                    text=normalized_text,
+                    images=normalized_images,
+                    audios=normalized_audios,
+                    files=normalized_files,
+                )
+            )
             self._last_reply_at = time.monotonic()
             self._condition.notify_all()
 
@@ -444,8 +494,10 @@ class _QQPilotRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            self._check_auth()
+            # 先读完请求体再鉴权：如果带着未读的 body 直接返回 401，Windows
+            # 可能在关闭连接时发送 RST，使客户端读不到本应返回的错误响应。
             raw_body = self._read_body()
+            self._check_auth()
             body = parse_json_body(raw_body)
             completion = self.plugin.handle_completion_request(body, is_disconnected=self._client_disconnected)
             if bool(body.get("stream", False)):
@@ -531,8 +583,7 @@ class QQPilotPlugin(MaiBotPlugin):
         self._server_thread: Optional[threading.Thread] = None
         self._collectors: Dict[str, ReplyCollector] = {}
         self._collectors_lock = threading.Lock()
-        self._images_lock = threading.Lock()
-        self._saved_images: List[str] = []
+        self._helpers: Optional[HelperRunner] = None
         self._ready = False
         self._bound_host = ""
         self._bound_port = 0
@@ -545,6 +596,7 @@ class QQPilotPlugin(MaiBotPlugin):
 
         self._loop = asyncio.get_running_loop()
         self._initialize_store()
+        self._initialize_helpers()
         if self.config.plugin.enabled:
             started = await self._start_server()
             await self._set_ready(started)
@@ -584,6 +636,7 @@ class QQPilotPlugin(MaiBotPlugin):
         old_network = self._active_network
         self.set_plugin_config(config_data)
         self._initialize_store()
+        self._initialize_helpers()
 
         new_network = self._network_signature()
         enabled = self.config.plugin.enabled
@@ -663,6 +716,24 @@ class QQPilotPlugin(MaiBotPlugin):
             removed = self._store.prune(self.config.conversation.retention_days)
             if removed:
                 self._logger.info("已清理 %s 个超过保留期的 QQPilot 会话", removed)
+
+    def _initialize_helpers(self) -> None:
+        """按当前配置重新定位辅助程序。"""
+
+        helper = self.config.helper
+        self._helpers = HelperRunner(
+            helper.qqpilot_dir,
+            use_get_chat_name=helper.use_get_chat_name,
+            use_upload_files=helper.use_upload_files,
+            timeout_sec=helper.timeout_sec,
+            logger=self.logger,
+        )
+        if helper.qqpilot_dir.strip():
+            self.logger.info(
+                "QQPilot 辅助程序：get_chat_name=%s，UploadFiles=%s",
+                self._helpers.get_chat_name_path or "未找到",
+                self._helpers.upload_files_path or "未找到",
+            )
 
     async def _set_ready(self, ready: bool) -> None:
         """向 Host 上报网关状态。"""
@@ -764,18 +835,33 @@ class QQPilotPlugin(MaiBotPlugin):
                 parsed.stream,
             )
 
-        self._delete_previous_images()
-        conversation = self._store.resolve(parsed.messages)
         fingerprints = [message.fingerprint for message in parsed.messages]
-        known = self._store.known_fingerprints(conversation.conversation_id, fingerprints)
-        # 会话归类可能因保留期或用户改名而变化；全局去重保证历史消息不会被重放。
-        known.update(self._store.known_fingerprints_global(fingerprints))
+        # 会话归类可能因保留期、OCR 标题或用户改名而变化；先做全局去重，
+        # 避免重复上下文触发一次无意义的 OCR 与 ChatCompletion 等待。
+        known = self._store.known_fingerprints_global(fingerprints)
         new_messages = [message for message in parsed.messages if message.fingerprint not in known]
 
         if not new_messages:
             if self.config.debug.log_requests:
+                self.logger.info("上下文没有新消息，返回空回复")
+            return build_empty_completion(parsed.model)
+
+        chat_name = self._helpers.get_chat_name() if self._helpers is not None else None
+        conversation = self._store.resolve(parsed.messages, chat_name=chat_name)
+        known.update(self._store.known_fingerprints(conversation.conversation_id, fingerprints))
+        new_messages = [message for message in parsed.messages if message.fingerprint not in known]
+        if not new_messages:
+            if self.config.debug.log_requests:
                 self.logger.info("会话 %s 没有新消息，返回空回复", conversation.conversation_id)
             return build_empty_completion(parsed.model)
+
+        if self.config.debug.log_requests and chat_name:
+            self.logger.info(
+                "聊天名称 OCR：%s → 会话 %s（%s）",
+                chat_name,
+                conversation.conversation_id,
+                conversation.kind,
+            )
 
         collector = ReplyCollector()
         with self._collectors_lock:
@@ -812,21 +898,32 @@ class QQPilotPlugin(MaiBotPlugin):
 
         text = REPLY_SEPARATOR.join(piece.text for piece in pieces if piece.text)
         images: List[str] = []
+        audios: List[str] = []
+        files: List[str] = []
         for piece in pieces:
             images.extend(piece.images)
-        limit = int(self.config.image.max_reply_images)
-        if limit > 0 and len(images) > limit:
-            self.logger.warning("回复图片 %s 张，超过上限 %s，已截断", len(images), limit)
-            images = images[:limit]
+            audios.extend(piece.audios)
+            files.extend(piece.files)
 
-        if text or images:
+        for label, values, limit in (
+            ("图片", images, self.config.attachment.max_reply_images),
+            ("音频", audios, self.config.attachment.max_reply_audios),
+            ("文件", files, self.config.attachment.max_reply_files),
+        ):
+            if limit > 0 and len(values) > limit:
+                self.logger.warning("回复%s %s 个，超过上限 %s，已截断", label, len(values), limit)
+                del values[limit:]
+
+        if text or images or audios or files:
             self.logger.info(
-                "会话 %s 收到回复：文本 %s 字，图片 %s 张",
+                "会话 %s 收到回复：文本 %s 字，图片 %s 张，音频 %s 条，文件 %s 个",
                 conversation.conversation_id,
                 len(text),
                 len(images),
+                len(audios),
+                len(files),
             )
-        return build_completion(parsed.model, text, images)
+        return build_completion(parsed.model, text, images, audios, files)
 
     def _route_inbound(self, message: InboundMessage, conversation: Conversation) -> None:
         """把一条消息提交到 Host 事件循环并等待注入结果。"""
@@ -952,8 +1049,8 @@ class QQPilotPlugin(MaiBotPlugin):
         """接收 Host 出站消息，写入等待中的 ChatCompletion 请求。"""
 
         del route, metadata, kwargs
-        text, images = self._extract_outbound(message)
-        if not text and not images:
+        text, images, audios, files = self._extract_outbound(message)
+        if not text and not images and not audios and not files:
             return {"success": True, "external_message_id": None, "metadata": {"empty": True}}
 
         conversation_id = self._outbound_conversation_id(message)
@@ -966,25 +1063,42 @@ class QQPilotPlugin(MaiBotPlugin):
                 "metadata": {"dropped": True, "reason": "no_active_request"},
             }
 
-        if images and self.config.image.should_save:
-            for image_url in images:
-                self._save_image(image_url)
-        collector.add(text, images)
+        remaining_files = files
+        if files:
+            try:
+                remaining_files = await self._upload_outbound_files(files)
+            except Exception:
+                self.logger.exception("UploadFiles 上传过程发生异常，文件回退到 ChatCompletion 响应")
+                remaining_files = files
+        file_urls = [file.url for file in remaining_files if file.url]
+        if remaining_files:
+            skipped = sum(1 for file in remaining_files if not file.url)
+            if skipped:
+                self.logger.warning("有 %s 个文件既未上传成功，也没有可回退的 URL/base64，已跳过", skipped)
+
+        collector.add(text, images, audios, file_urls)
         external_id = f"qqpilot-reply-{uuid.uuid4().hex[:16]}"
         if self.config.debug.log_requests:
             self.logger.info(
-                "投递回复到会话 %s：文本 %s 字，图片 %s 张",
+                "投递回复到会话 %s：文本 %s 字，图片 %s 张，音频 %s 条，待返回文件 %s 个",
                 conversation_id or "<fallback>",
                 len(text),
                 len(images),
+                len(audios),
+                len(file_urls),
             )
         return {"success": True, "external_message_id": external_id}
 
-    def _extract_outbound(self, message: Dict[str, Any]) -> Tuple[str, List[str]]:
-        """从 Host 消息中提取文本与图片 Data URL。"""
+    def _extract_outbound(
+        self,
+        message: Dict[str, Any],
+    ) -> Tuple[str, List[str], List[str], List[OutboundFile]]:
+        """从 Host 消息中提取文本与图片、音频、文件附件。"""
 
         texts: List[str] = []
         images: List[str] = []
+        audios: List[str] = []
+        files: List[OutboundFile] = []
 
         raw_message = message.get("raw_message")
         if isinstance(raw_message, list):
@@ -1004,20 +1118,29 @@ class QQPilotPlugin(MaiBotPlugin):
                     if nickname:
                         texts.append(f"@{nickname}")
                     continue
-                if segment_type not in ("image", "emoji"):
+                if segment_type in ("image", "emoji"):
+                    image_url = self._segment_to_data_url(segment, "image/png")
+                    if image_url:
+                        images.append(image_url)
                     continue
-                image_url = self._segment_to_data_url(segment)
-                if image_url:
-                    images.append(image_url)
+                if segment_type in ("voice", "audio", "record"):
+                    audio_url = self._segment_to_data_url(segment, "audio/wav")
+                    if audio_url:
+                        audios.append(audio_url)
+                    continue
+                if segment_type == "file":
+                    file_item = self._extract_outbound_file(segment)
+                    if file_item is not None:
+                        files.append(file_item)
 
         if not texts and isinstance(message.get("processed_plain_text"), str):
             texts.append(message["processed_plain_text"])
 
-        return "".join(texts).strip(), images
+        return "".join(texts).strip(), images, audios, files
 
     @staticmethod
-    def _segment_to_data_url(segment: Dict[str, Any]) -> str:
-        """把图片消息段转换成 QQPilot 可读取的 Data URL。"""
+    def _segment_to_data_url(segment: Dict[str, Any], default_mime: str) -> str:
+        """把二进制消息段转换成 QQPilot 可读取的 Data URL 或远程 URL。"""
 
         encoded = segment.get("binary_data_base64")
         if isinstance(encoded, str) and encoded:
@@ -1026,12 +1149,222 @@ class QQPilotPlugin(MaiBotPlugin):
             except Exception:
                 return ""
             if binary:
-                return to_data_url(binary)
+                return to_data_url(binary, default_mime)
 
         data = segment.get("data")
-        if isinstance(data, str) and data.startswith("data:image/"):
+        if isinstance(data, str) and data.startswith(("data:", "http://", "https://")):
             return data
+        if isinstance(data, dict):
+            data_url = data.get("url")
+            if isinstance(data_url, str) and data_url.startswith(("data:", "http://", "https://")):
+                return data_url
         return ""
+
+    def _extract_outbound_file(self, segment: Dict[str, Any]) -> Optional[OutboundFile]:
+        """解析 MaiBot 文件消息段，兼容 FileComponent 的几种负载写法。"""
+
+        data = segment.get("data")
+        if isinstance(data, str):
+            if data.startswith(("data:", "http://", "https://")):
+                return OutboundFile(url=data)
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        name = str(data.get("name") or data.get("file_name") or data.get("filename") or "").strip()
+        mime_type = str(data.get("mime_type") or data.get("mime") or "").strip()
+        url = str(data.get("url") or data.get("file_url") or "").strip()
+        local_path: Optional[Path] = None
+
+        path_text = str(data.get("file_path") or data.get("path") or data.get("local_path") or "").strip()
+        if path_text:
+            local_candidate = Path(path_text.removeprefix("file://").removeprefix("FILE://"))
+            try:
+                if local_candidate.is_file():
+                    local_path = local_candidate.resolve()
+            except OSError:
+                pass
+        if url.startswith(("file://", "FILE://")):
+            local_candidate = Path(url[7:])
+            try:
+                if local_candidate.is_file():
+                    local_path = local_candidate.resolve()
+                    url = ""
+            except OSError:
+                pass
+        elif url and not url.startswith(("data:", "http://", "https://")):
+            local_candidate = Path(url)
+            try:
+                if local_candidate.is_file():
+                    local_path = local_candidate.resolve()
+                url = ""
+            except OSError:
+                url = ""
+
+        encoded = data.get("base64") or data.get("base64_data") or data.get("binary_data_base64")
+        if isinstance(encoded, str) and encoded:
+            if encoded.startswith("data:"):
+                url = encoded
+            else:
+                try:
+                    binary = base64.b64decode("".join(encoded.split()).encode("ascii"), validate=True)
+                except Exception:
+                    self.logger.warning("忽略无法解析 base64 的文件附件：%s", name or "<未命名>")
+                else:
+                    resolved_mime = mime_type or mime_from_name(name)
+                    url = to_data_url(binary, resolved_mime)
+
+        file_ref = str(data.get("file_ref") or "").strip()
+        if local_path is None and file_ref:
+            blob_path = self._resolve_file_reference(file_ref)
+            if blob_path is not None:
+                local_path = blob_path
+
+        if local_path is not None and not url:
+            url = self._read_local_file_as_data_url(local_path, mime_type or mime_from_name(name))
+
+        if not url and local_path is None:
+            if file_ref:
+                self.logger.warning(
+                    "文件段只有 file_ref，但未找到对应的 MaiBot blob，无法发送：%s",
+                    name or file_ref[:24],
+                )
+            return None
+        return OutboundFile(name=name, url=url, local_path=local_path, file_ref=file_ref)
+
+    def _file_blob_dir(self) -> Optional[Path]:
+        """查找 MaiBot 文件服务的 blob 目录。"""
+
+        configured = self.config.attachment.file_blob_dir.strip()
+        if configured:
+            path = Path(configured).expanduser()
+            if not path.is_absolute():
+                path = Path(self.ctx.paths.data_dir) / path
+            try:
+                return path if path.is_dir() else None
+            except OSError:
+                return None
+
+        data_dir = Path(self.ctx.paths.data_dir)
+        # 标准实例：data/plugins/<plugin_id>/ -> data/files。
+        for candidate in (
+            data_dir.parent.parent / "files",
+            data_dir.parent / "files",
+            data_dir / "files",
+        ):
+            try:
+                if candidate.is_dir():
+                    return candidate
+            except OSError:
+                continue
+        return None
+
+    def _resolve_file_reference(self, file_ref: str) -> Optional[Path]:
+        """把 32 位十六进制 file_ref 解析成本地 blob 路径。
+
+        MaiBot 1.4.11 在消息网关里只传出 file_ref，不提供文件字节，也没有
+        可用的聊天文件作用域令牌。因此这里只读取实例 data/files 中与
+        file_ref 一一对应的 blob，并拒绝路径穿越和指向目录外的链接。
+        """
+
+        if re.fullmatch(r"[0-9a-f]{32}", file_ref) is None:
+            return None
+        blob_dir = self._file_blob_dir()
+        if blob_dir is None:
+            return None
+        try:
+            root = blob_dir.resolve()
+            candidate = (root / f"{file_ref}.blob").resolve()
+            if candidate.parent != root or not candidate.is_file():
+                return None
+        except OSError:
+            return None
+        return candidate
+
+    def _read_local_file_as_data_url(self, path: Path, mime_type: str) -> str:
+        """读取本地文件作为 ChatCompletion 回退；过大的文件只交给 UploadFiles。"""
+
+        try:
+            if path.stat().st_size > 32 * 1024 * 1024:
+                return ""
+            return to_data_url(path.read_bytes(), mime_type or mime_from_name(path.name))
+        except OSError as exc:
+            self.logger.warning("读取本地附件失败：%s（%s）", path, exc)
+            return ""
+
+    async def _upload_outbound_files(self, files: Sequence[OutboundFile]) -> List[OutboundFile]:
+        """尝试用 UploadFiles 发送文件，返回仍需写入 ChatCompletion 的文件。"""
+
+        if self._helpers is None or not self._helpers.has_upload_files:
+            return list(files)
+
+        with tempfile.TemporaryDirectory(prefix="qqpilot-upload-") as temp_dir:
+            upload_paths: List[Path] = []
+            uploaded_entries: List[OutboundFile] = []
+            for file_item in files:
+                path = self._materialize_file_for_upload(file_item, Path(temp_dir))
+                if path is not None:
+                    upload_paths.append(path)
+                    uploaded_entries.append(file_item)
+
+            if not upload_paths:
+                return list(files)
+
+            ok, detail = await self._helpers.upload_files(upload_paths)
+            if not ok:
+                self.logger.warning(
+                    "UploadFiles 未成功，文件回退到 ChatCompletion 的 files 字段：%s",
+                    detail or "未知错误",
+                )
+                return list(files)
+
+            uploaded_ids = {id(item) for item in uploaded_entries}
+            self.logger.info("UploadFiles 已发送 %s 个文件", len(uploaded_entries))
+            return [item for item in files if id(item) not in uploaded_ids]
+
+    def _materialize_file_for_upload(
+        self,
+        file_item: OutboundFile,
+        temp_dir: Path,
+    ) -> Optional[Path]:
+        """把文件临时写到磁盘供 UploadFiles 使用，上传结束后自动删除。"""
+
+        source_path: Optional[Path] = None
+        binary = b""
+        try:
+            if file_item.local_path is not None and file_item.local_path.is_file():
+                source_path = file_item.local_path
+        except OSError:
+            source_path = None
+        if source_path is not None:
+            mime_type = mime_from_name(file_item.name or source_path.name)
+        elif file_item.url.startswith("data:"):
+            try:
+                mime_type, binary = parse_data_url(file_item.url)
+            except ValueError:
+                return None
+        else:
+            return None
+        extension = resolve_attachment_extension(mime_type)
+        fallback_name = source_path.name if source_path is not None else f"attachment.{extension}"
+        original_name = Path((file_item.name or fallback_name).replace("\\", "/")).name.strip()
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", original_name).strip(" .")[:120]
+        if not safe_name:
+            safe_name = f"attachment.{extension}"
+        elif not Path(safe_name).suffix:
+            safe_name = f"{safe_name}.{extension}"
+        target_dir = temp_dir / uuid.uuid4().hex[:10]
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / safe_name
+        try:
+            if source_path is not None:
+                shutil.copyfile(source_path, target)
+            else:
+                target.write_bytes(binary)
+        except OSError as exc:
+            self.logger.warning("临时写入待上传文件失败：%s", exc)
+            return None
+        return target
 
     def _outbound_conversation_id(self, message: Dict[str, Any]) -> Optional[str]:
         """根据 Host 消息中的群/用户信息定位等待中的会话。"""
@@ -1063,56 +1396,13 @@ class QQPilotPlugin(MaiBotPlugin):
                 self.logger.debug("未找到会话 %s 对应的等待请求", conversation_id)
             return None
 
-    # ------------------------------------------------------------------ 图片落盘
-
-    def _image_directory(self) -> Optional[Path]:
-        configured = self.config.image.resolved_path
-        if not configured:
-            return None
-        path = Path(configured)
-        if not path.is_absolute():
-            path = Path(self.ctx.paths.data_dir) / path
-        return path
-
-    def _save_image(self, data_url: str) -> None:
-        """按配置把图片额外保存到磁盘。"""
-
-        directory = self._image_directory()
-        if directory is None:
-            return
-        try:
-            mime, binary = parse_data_url(data_url)
-            directory.mkdir(parents=True, exist_ok=True)
-            filename = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.{resolve_image_extension(mime)}"
-            filepath = directory / filename
-            filepath.write_bytes(binary)
-            if self.config.image.should_delete:
-                with self._images_lock:
-                    self._saved_images.append(str(filepath))
-            self.logger.debug("回复图片已保存：%s", filepath)
-        except Exception:
-            self.logger.exception("保存回复图片失败")
-
-    def _delete_previous_images(self) -> None:
-        """删除上一次请求保存的图片（可选功能）。"""
-
-        if not self.config.image.should_delete:
-            return
-        with self._images_lock:
-            saved = list(self._saved_images)
-            self._saved_images.clear()
-        for filepath in saved:
-            try:
-                Path(filepath).unlink(missing_ok=True)
-            except OSError as exc:
-                self.logger.warning("删除旧图片失败：%s（%s）", filepath, exc)
-
     # ------------------------------------------------------------------ 健康检查
 
     def health_payload(self) -> Dict[str, Any]:
         """返回可直接用于排障的健康状态。"""
 
         stats = self._store.stats() if self._store is not None else {}
+        helpers = self._helpers.describe() if self._helpers is not None else {}
         return {
             "status": "ok" if self._ready else "not_ready",
             "plugin": "QQPilotAdapter",
@@ -1121,6 +1411,7 @@ class QQPilotPlugin(MaiBotPlugin):
             "listen": {"host": self._bound_host, "port": self._bound_port},
             "active_requests": len(self._collectors),
             "store": stats,
+            "helpers": helpers,
         }
 
     @property

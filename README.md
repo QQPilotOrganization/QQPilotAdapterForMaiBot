@@ -1,39 +1,35 @@
 # QQPilotAdapter
 
-把 [QQPilot](https://github.com/Na2Cr2O7/QQPilot) 的 OpenAI ChatCompletion 请求接入 [MaiBot](https://docs.mai-mai.org/) 的第三方适配器。
+把 [QQPilot](https://github.com/QQPilotOrganization/QQPilot) / QQPilotLinux-Next 的 OpenAI ChatCompletion 请求接入 [MaiBot](https://docs.mai-mai.org/) 的第三方适配器。
 
-QQPilot 会把聊天记录拼成：
+当前版本：**3.1.0**。适配 MaiBot 1.4.x（实测 1.4.11 / SDK 2.24.0）与 QQPilot 新版附件协议。
 
-```text
-[time] 2023-10-17 10:00 [username] Alice [content] 你好，请问在吗？
-[time] 2023-10-17 10:01 [username] Bob [content] 在的，有什么可以帮你？
-```
+## 功能
 
-本插件解析这些消息并注入 MaiBot，再把 MaiBot 的回复作为 ChatCompletion 响应返回给 QQPilot。旧版本使用 `plugins.QQPilotAdapter.*` 绝对导入，在 MaiBot 新版插件 Runner 中会报 `No module named 'plugins.QQPilotAdapter'`；3.0.0 已改为 SDK 相对导入并重写启动链路。
+- 接收 QQPilot 的聊天记录，注入 MaiBot，并把 MaiBot 回复作为 ChatCompletion 返回。
+- 支持文本、图片、表情包、音频、文件；支持普通 JSON 与 SSE。
+- 回复图片/音频/文件写入 `choices[0].message.images` / `audios` / `files`，不再依赖本插件把图片保存到磁盘。
+- 可选调用 QQPilot 的 `UploadFiles` 直接上传文件；失败时自动回退到 ChatCompletion 的 `files`。
+- 可选调用 `get_chat_name` / `get_chat_name2` 读取聊天标题，稳定区分群聊；失败时回退到历史消息归类。
+- 按消息指纹去重，支持会话保留期、Bearer 鉴权、客户端断开检测和配置热更新。
 
 ## 安装
 
-1. 将整个目录放到 `MaiBot/plugins/QQPilotAdapter/`（目录名必须是 `QQPilotAdapter`）。
-2. 确认 MaiBot 的 `pyproject.toml` / 虚拟环境中有 `maibot-plugin-sdk >= 2.10.0` 和 `pillow`。
+1. 将整个目录放到 `MaiBot/plugins/QQPilotAdapter/`（目录名保持不变）。
+2. 确认 MaiBot 运行环境有 `maibot-plugin-sdk` 与 `Pillow`；当前 `_manifest.json` 支持 MaiBot 1.3.x–1.4.x、SDK 2.10+。
 3. 启动 MaiBot，确认日志出现：
    ```text
    QQPilot 适配器已就绪：在 QQPilot 中填写 http://127.0.0.1:7749/v1
    ```
+4. 在 QQPilot 的服务器地址中填写：
 
-## QQPilot 设置
+   ```text
+   http://127.0.0.1:7749/v1
+   ```
 
-在 QQPilot 的服务器地址中填写：
+   `model` 可任意填写，插件会原样回显。若设置了 `server.auth_token`，QQPilot 的 `api_key` 必须填写相同值。
 
-```text
-http://127.0.0.1:7749/v1
-```
-
-- `model` 随便填，插件会原样回显。
-- `stream` 为 `false` 时返回普通 JSON；为 `true` 时返回 SSE。
-- 如果配置了 `server.auth_token`，QQPilot 的 `api_key` 必须填写相同的值。
-- QQPilot 的 `remote_server_timeout` 建议不低于插件的 `reply.total_timeout_sec`。
-
-## 插件配置
+## 配置
 
 配置文件为插件目录下的 `config.toml`：
 
@@ -41,23 +37,29 @@ http://127.0.0.1:7749/v1
 [plugin]
 enabled = true
 account_id = "qqpilot"
-config_version = "2.1.0"
+config_version = "3.1.0"
 
 [server]
-host = "127.0.0.1"       # 只在本机使用时保持 127.0.0.1
+host = "127.0.0.1"
 port = 7749
-auth_token = ""          # 可选，填写后必须与 QQPilot 的 api_key 一致
+auth_token = ""
 max_body_mb = 32
 
 [reply]
-total_timeout_sec = 120.0 # 一次请求最多等多久
-idle_timeout_sec = 15.0   # 首条回复后多久没有新回复就结束
+total_timeout_sec = 120.0
+idle_timeout_sec = 15.0
 
-[image]
-path = ""                 # 可选：额外把图片保存到磁盘
-save_to_disk = false      # 现代 QQPilot 直接从响应 JSON 读图，通常无需开启
-delete_after_next_request = false
+[helper]
+qqpilot_dir = ""
+use_get_chat_name = true
+use_upload_files = true
+timeout_sec = 90.0
+
+[attachment]
 max_reply_images = 9
+max_reply_audios = 3
+max_reply_files = 9
+file_blob_dir = ""
 
 [conversation]
 single_user_as_private = true
@@ -69,72 +71,111 @@ retention_days = 0
 log_requests = false
 ```
 
-旧版 `[image] ImagePath` 与 `deleteImageInTheNextRequest` 仍然保留兼容；如果只配置了旧字段，插件会按旧字段工作。
+### 版本迁移
 
-## 图片
+- 旧版 `[image]` 的 `path`、`save_to_disk`、`delete_after_next_request`、`ImagePath`、`deleteImageInTheNextRequest` 已移除。回复图片始终通过 QQPilot ChatCompletion API 的原生 `images` 字段返回到 QQPilot，不再持久化保存。
+- 数量限制移到 `[attachment]`；辅助程序设置放在 `[helper]`。旧配置中的未知字段不会让插件报错，但不会再生效，请按上面的新结构补充配置。
 
-- 入站：QQPilot 以 `data:image/...;base64,...` 发送图片，插件会按尺寸区分普通图片和表情包，并注入 MaiBot。
-- 出站：插件把 MaiBot 回复中的图片放入：
+## QQPilot 辅助程序（可选）
 
-  ```json
-  {
-    "choices": [
-      {
-        "message": {
-          "role": "assistant",
-          "content": "回复文本",
-          "images": [
-            { "type": "image_url", "image_url": { "url": "data:image/png;base64,..." } }
-          ]
-        }
+`[helper] qqpilot_dir` 指向辅助程序所在目录：
+
+| 平台 | 建议目录 | 目录内应有 |
+|---|---|---|
+| Windows QQPilot | `data` 目录（与 `config.ini` 同级） | `get_chat_name.exe` 或 `get_chat_name2.exe`、`UploadFiles.exe` |
+| QQPilotLinux-Next | 仓库根目录 | `scripts/get_chat_name.sh`、`scripts/UploadFiles.sh` |
+
+插件会自动搜索配置目录本身及其 `data`、`scripts` 子目录。留空、找不到或未启用时，不会阻止主流程，而是使用回退逻辑。
+
+### get_chat_name / get_chat_name2
+
+- Windows 同时支持 `get_chat_name.exe`（Windows OCR）与 `get_chat_name2.exe`，不必改名。
+- `get_chat_name2.exe` 直接运行并读取标准输出；需要 `config.ini`、`getChatName.ini` 等文件与程序位于同一目录。
+- `get_chat_name.exe` 会优先尝试 `-l zh-Hans-CN -o <临时文件>`，也兼容把 `get_chat_name2.exe` 改名后的用法。
+- Linux-Next 调用 `scripts/get_chat_name.sh --json` 并读取 JSON 中的 `name`。
+- 群标题末尾的 `(53)` / `（53）` 会被视为人数并去掉，人数变化不会新建会话；人数标记或多个参与者表示群聊，单个参与者且没有人数标记时按私聊处理。
+- 程序缺失、超时、退出码非 0 或没有可用输出时，回退到历史消息重叠度与参与者重合度归类。
+
+`get_chat_name` 依赖截图与 OCR，需要 QQ 窗口处于前台且显示目标聊天。
+
+### UploadFiles
+
+- 启用后，MaiBot 回复里的文件（`file` 消息段）会直接交给 `UploadFiles` 发送到当前 QQ 聊天，不再放入 ChatCompletion 的 `files` 字段。
+- 支持 MaiBot 文件段的 `url`、`base64`/`base64_data`、本地路径，以及 1.4.x 文件服务的 `file_ref`。
+- 内联文件会临时写入系统临时目录供上传，调用结束后自动删除；这是上传过程的临时文件，不是旧的“保存回复图片”功能。
+- `UploadFiles` 未配置、超时或退出码非 0 时，文件会回退到 ChatCompletion 的 `files` 字段（Data URL 或远程 URL）。
+- 图片与音频不走 `UploadFiles`，仍由 QQPilot 从 `images` / `audios` 字段读取。
+- `UploadFiles` 会立即向当前聊天发送文件，发送顺序可能早于文字回复。
+
+## ChatCompletion 响应
+
+非流式响应示例：
+
+```json
+{
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "回复文本",
+        "images": [
+          { "type": "image_url", "image_url": { "url": "data:image/png;base64,..." } }
+        ],
+        "audios": [
+          { "type": "audio_url", "audio_url": { "url": "data:audio/wav;base64,..." } }
+        ],
+        "files": [
+          { "type": "file_url", "file_url": { "url": "data:text/plain;base64,..." } }
+        ]
       }
-    ]
-  }
-  ```
+    }
+  ]
+}
+```
 
-  QQPilot 1.5.14+ 会从 `choices[0].message.images` 读取图片，因此不再依赖 `data/Images` 目录。
+SSE 模式会在包含正文的 `delta` 中一并返回 `images`、`audios`、`files`。多段文本仍用 `[[NEXT]]` 连接。
+
+### MaiBot file_ref 的解析
+
+MaiBot 1.4.x 的消息网关在文件消息段里通常只提供 `file_ref`，不提供文件字节。插件会：
+
+1. 默认查找 MaiBot 实例的 `data/files/<file_ref>.blob`；
+2. 校验 `file_ref` 为 32 位十六进制并确认文件位于该目录内；
+3. 用原文件名临时复制后再交给 `UploadFiles`，或读取内容作为 `files` 回退。
+
+如果 MaiBot 文件存储使用自定义目录，请把 `[attachment] file_blob_dir` 指向实际的 `files` 目录。若无法找到 blob，日志会给出提示并跳过该文件，不影响文本回复。
 
 ## 会话归类与去重
 
-QQPilot 的请求没有群号，插件会用历史消息指纹和参与者重合度判断是否属于同一个会话：
-
-- 只有一个用户时按私聊处理，私聊 ID 由用户名稳定生成；
-- 多个用户时优先匹配历史消息重叠度 ≥ `overlap_threshold` 的群聊；
-- 没有足够重叠时，如果参与者重合度 ≥ `member_overlap_threshold` 且会话足够新，也归入该群；
-- 已注入的消息按 `(会话, 消息指纹)` 去重，QQPilot 每次携带完整上下文也不会重复触发 MaiBot 回复。
+- 有 OCR 聊天标题时：群聊使用标题的稳定哈希作为会话 ID；私聊仍使用用户名派生 ID。
+- 没有标题、程序失败或未启用时：单用户按私聊处理；多用户按历史消息重叠度与参与者重合度归类。
+- 已注入消息按“会话 + 消息指纹”去重，并额外做全局指纹去重；QQPilot 重复携带旧上下文时不会再次触发 MaiBot。
+- 完全重复的请求会在调用 OCR 前直接返回空回复。
 
 ## 排障
 
-- `No module named 'plugins.QQPilotAdapter'`：确认使用 3.0.0，且插件目录名为 `QQPilotAdapter`。
-- `启动 QQPilot HTTP 服务失败`：端口被占用，修改 `server.port` 后重启或热更新配置。
-- `QQPilot 适配器尚未就绪`：查看 MaiBot 日志中是否有网关注册失败或商店/模型初始化错误。
-- `等待 MaiBot 回复超时`：MaiBot 没有产生回复，或 `total_timeout_sec` 太短。QQPilot 会得到空回复。
-- 健康检查：`GET http://127.0.0.1:7749/health`。
+- `No module named 'plugins.QQPilotAdapter'`：确认使用 3.x，插件目录名为 `QQPilotAdapter`，并使用相对导入。
+- `启动 QQPilot HTTP 服务失败`：端口被占用；修改 `server.port` 后重启或热更新配置。
+- `QQPilot 适配器尚未就绪`：查看 MaiBot 日志中的网关注册或配置错误。
+- 健康检查：`GET http://127.0.0.1:7749/health`。其中 `helpers.get_chat_name.available`、`helpers.upload_files.available` 可用于确认程序是否被找到。
+- 群聊被拆成多个会话：检查 `get_chat_name` 是否稳定返回相同标题；必要时关闭 `use_get_chat_name` 改走历史归类。
+- 文件没有发出：确认 `UploadFiles.exe` 与配置目录正确、QQ 窗口可操作，并查看日志中的回退提示。
 
 ## 测试
 
-在仓库根目录执行：
+在已安装 `maibot-plugin-sdk`、Pillow、pytest 的环境中执行：
 
 ```powershell
-.\Test\MaiBot\.venv\Scripts\python.exe -m pytest tests -q
+python -m pytest tests -q
 ```
 
-联调时可启动 MaiBot 后发送：
+当前测试覆盖协议解析、三类附件响应、SSE、去重、OCR 会话归类、辅助程序发现与调用、UploadFiles 成功/失败回退、`file_ref` 解析和 HTTP 集成。
 
-```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:7749/v1/chat/completions `
-  -ContentType 'application/json' -Body (@{
-    model = 'qqpilot-mai'
-    stream = $false
-    messages = @(@{
-      role = 'user'
-      content = "[time] $(Get-Date -Format 'yyyy-MM-dd HH:mm') [username] 测试用户 [content] 你好"
-    })
-  } | ConvertTo-Json -Depth 5)
-```
+没有足够复杂的模型时，可以用 [模拟 LLM 的端到端测试](tests/e2e/README.md) 验证真实 MaiBot 的 Planner、replyer、消息网关和本插件之间的完整链路。
 
 ## 限制
 
 - 与主动回复类插件不兼容：没有等待中的 ChatCompletion 请求时，MaiBot 的主动消息没有可返回的通道。
-- 群号由插件推断，QQPilot 请求中不含真实 QQ 群号。
-- 纯图片且没有文本的 QQPilot 消息不携带用户名，插件会跳过并记录日志。
+- 群号仍由插件推断，QQPilot 请求不含真实 QQ 群号；OCR 标题可能受窗口遮挡影响。
+- 远程 HTTP 文件 URL 不会下载后交给 UploadFiles，而是直接回退到 `files` 字段。
+- 只有 `file_ref` 且找不到对应 blob 的文件无法发送。

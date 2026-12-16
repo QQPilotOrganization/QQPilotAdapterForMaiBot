@@ -1,7 +1,7 @@
 [plugin]
 enabled = true
 account_id = "qqpilot"
-config_version = "2.1.0"
+config_version = "3.1.1"
 
 [server]
 host = "127.0.0.1"
@@ -13,13 +13,17 @@ max_body_mb = 32
 total_timeout_sec = 120.0
 idle_timeout_sec = 15.0
 
-[image]
-path = ""
-save_to_disk = false
-delete_after_next_request = false
+[helper]
+qqpilot_dir = ""
+use_get_chat_name = true
+use_upload_files = true
+timeout_sec = 90.0
+
+[attachment]
 max_reply_images = 9
-ImagePath = ""
-deleteImageInTheNextRequest = false
+max_reply_audios = 3
+max_reply_files = 9
+file_blob_dir = ""
 
 [conversation]
 single_user_as_private = true

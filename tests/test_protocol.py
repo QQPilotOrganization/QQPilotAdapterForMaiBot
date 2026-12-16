@@ -111,6 +111,25 @@ def test_build_completion_with_images() -> None:
     assert message["images"][0]["image_url"]["url"] == image_url
 
 
+def test_build_completion_with_all_attachment_kinds() -> None:
+    image_url = f"data:image/png;base64,{PNG_1X1}"
+    audio_url = "data:audio/wav;base64,AA=="
+    file_url = "data:text/plain;base64,aGk="
+
+    completion = build_completion("m", "回复", [image_url], [audio_url], [file_url])
+
+    message = completion["choices"][0]["message"]
+    assert message["images"][0]["image_url"]["url"] == image_url
+    assert message["audios"][0]["audio_url"]["url"] == audio_url
+    assert message["files"][0]["file_url"]["url"] == file_url
+
+    chunks = build_stream_chunks(completion)
+    delta = chunks[1]["choices"][0]["delta"]
+    assert delta["images"] == message["images"]
+    assert delta["audios"] == message["audios"]
+    assert delta["files"] == message["files"]
+
+
 def test_stream_chunks_end_with_done() -> None:
     chunks = build_stream_chunks(build_completion("m", "回复", []))
 

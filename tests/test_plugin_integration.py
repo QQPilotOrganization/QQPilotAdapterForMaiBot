@@ -4,6 +4,8 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import asyncio
+import base64
+import hashlib
 import http.client
 import json
 import logging
@@ -37,9 +39,22 @@ class FakeContext:
 class FakeGateway:
     """记录入站消息，并模拟 MaiBot 异步产生两段回复。"""
 
-    def __init__(self, plugin: QQPilotPlugin, *, auto_reply: bool = True) -> None:
+    def __init__(
+        self,
+        plugin: QQPilotPlugin,
+        *,
+        auto_reply: bool = True,
+        reply_parts: List[List[Dict[str, Any]]] | None = None,
+    ) -> None:
         self.plugin = plugin
         self.auto_reply = auto_reply
+        self.reply_parts = reply_parts or [
+            [{"type": "text", "data": {"text": "你好呀"}}],
+            [
+                {"type": "text", "data": {"text": "第二条"}},
+                {"type": "image", "data": "", "binary_data_base64": PNG_1X1},
+            ],
+        ]
         self.ready = False
         self.messages: List[Dict[str, Any]] = []
         self._reply_tasks: List[asyncio.Task[Any]] = []
@@ -58,28 +73,15 @@ class FakeGateway:
         return True
 
     async def _reply_later(self, inbound: Dict[str, Any]) -> None:
-        await asyncio.sleep(0.05)
         message_info = inbound["message_info"]
-        await self.plugin.send_to_platform(
-            {
-                "message_info": message_info,
-                "raw_message": [{"type": "text", "data": {"text": "你好呀"}}],
-            }
-        )
-        await asyncio.sleep(0.1)
-        await self.plugin.send_to_platform(
-            {
-                "message_info": message_info,
-                "raw_message": [
-                    {"type": "text", "data": {"text": "第二条"}},
-                    {
-                        "type": "image",
-                        "data": "",
-                        "binary_data_base64": PNG_1X1,
-                    },
-                ],
-            }
-        )
+        for index, parts in enumerate(self.reply_parts):
+            await asyncio.sleep(0.05 if index == 0 else 0.1)
+            await self.plugin.send_to_platform(
+                {
+                    "message_info": message_info,
+                    "raw_message": parts,
+                }
+            )
 
 
 def build_plugin(
@@ -89,14 +91,16 @@ def build_plugin(
     idle_timeout: float = 0.5,
     auth_token: str = "",
     auto_reply: bool = True,
+    helper_dir: str = "",
+    reply_parts: List[List[Dict[str, Any]]] | None = None,
 ) -> tuple[QQPilotPlugin, FakeGateway]:
     """构造插件、假上下文与假网关。"""
 
     plugin = QQPilotPlugin()
-    gateway = FakeGateway(plugin, auto_reply=auto_reply)
+    gateway = FakeGateway(plugin, auto_reply=auto_reply, reply_parts=reply_parts)
     plugin.set_plugin_config(
         {
-            "plugin": {"enabled": True, "account_id": "test", "config_version": "2.1.0"},
+            "plugin": {"enabled": True, "account_id": "test", "config_version": "3.1.0"},
             "server": {
                 "host": "127.0.0.1",
                 "port": 0,
@@ -104,7 +108,17 @@ def build_plugin(
                 "max_body_mb": 8,
             },
             "reply": {"total_timeout_sec": reply_timeout, "idle_timeout_sec": idle_timeout},
-            "image": {"max_reply_images": 4},
+            "helper": {
+                "qqpilot_dir": helper_dir,
+                "use_get_chat_name": True,
+                "use_upload_files": True,
+                "timeout_sec": 5.0,
+            },
+            "attachment": {
+                "max_reply_images": 4,
+                "max_reply_audios": 4,
+                "max_reply_files": 4,
+            },
         }
     )
     plugin._set_context(FakeContext(tmp_path, gateway))  # type: ignore[arg-type]
@@ -280,7 +294,7 @@ def test_config_update_disables_and_reenables_server(tmp_path: Path) -> None:
 
             disabled = plugin.get_plugin_config_data()
             disabled["plugin"]["enabled"] = False
-            await plugin.on_config_update("self", disabled, "2.1.0")
+            await plugin.on_config_update("self", disabled, "3.1.0")
 
             assert not plugin.is_ready
             assert plugin._httpd is None
@@ -288,10 +302,186 @@ def test_config_update_disables_and_reenables_server(tmp_path: Path) -> None:
             enabled = plugin.get_plugin_config_data()
             enabled["plugin"]["enabled"] = True
             enabled["server"]["port"] = 0
-            await plugin.on_config_update("self", enabled, "2.1.0")
+            await plugin.on_config_update("self", enabled, "3.1.0")
 
             assert plugin.is_ready
             assert plugin._httpd is not None
+        finally:
+            await plugin.on_unload()
+
+    asyncio.run(scenario())
+
+
+def test_http_gateway_returns_all_attachment_kinds(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        wav_base64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00").decode("ascii")
+        file_base64 = base64.b64encode(b"hello file").decode("ascii")
+        reply_parts = [
+            [
+                {"type": "text", "data": {"text": "附件来了"}},
+                {"type": "image", "data": "", "binary_data_base64": PNG_1X1},
+                {"type": "voice", "data": "", "binary_data_base64": wav_base64},
+                {
+                    "type": "file",
+                    "data": {
+                        "name": "note.txt",
+                        "mime_type": "text/plain",
+                        "base64": file_base64,
+                    },
+                },
+            ]
+        ]
+        plugin, _ = build_plugin(tmp_path, reply_parts=reply_parts, idle_timeout=0.5)
+        await plugin.on_load()
+        try:
+            status, body = await asyncio.to_thread(_post_json, plugin._bound_port, _group_payload())
+
+            assert status == 200
+            message = body["choices"][0]["message"]
+            assert message["content"] == "附件来了"
+            assert message["images"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+            assert message["audios"][0]["audio_url"]["url"].startswith("data:audio/wav;base64,")
+            assert message["files"][0]["file_url"]["url"].startswith("data:text/plain;base64,")
+        finally:
+            await plugin.on_unload()
+
+    asyncio.run(scenario())
+
+
+def test_upload_files_path_is_used_and_temp_file_is_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        file_base64 = base64.b64encode(b"hello upload").decode("ascii")
+        reply_parts = [
+            [
+                {"type": "text", "data": {"text": "文件来了"}},
+                {
+                    "type": "file",
+                    "data": {
+                        "name": "report.txt",
+                        "mime_type": "text/plain",
+                        "base64": file_base64,
+                    },
+                },
+            ]
+        ]
+        plugin, _ = build_plugin(tmp_path, reply_parts=reply_parts, idle_timeout=0.5)
+        await plugin.on_load()
+        try:
+            assert plugin._helpers is not None
+            plugin._helpers._upload_files_paths = [Path("UploadFiles.exe")]
+            uploaded: List[Path] = []
+            uploaded_contents: List[bytes] = []
+
+            async def fake_upload(files: List[Path]) -> tuple[bool, str]:
+                uploaded.extend(files)
+                uploaded_contents.extend(path.read_bytes() for path in files)
+                return True, "sent"
+
+            monkeypatch.setattr(plugin._helpers, "upload_files", fake_upload)
+            status, body = await asyncio.to_thread(_post_json, plugin._bound_port, _group_payload())
+
+            assert status == 200
+            message = body["choices"][0]["message"]
+            assert message["content"] == "文件来了"
+            assert "files" not in message
+            assert len(uploaded) == 1
+            assert uploaded[0].name == "report.txt"
+            assert uploaded_contents == [b"hello upload"]
+            assert not uploaded[0].exists()
+        finally:
+            await plugin.on_unload()
+
+    asyncio.run(scenario())
+
+
+def test_upload_files_failure_falls_back_to_response_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        file_base64 = base64.b64encode(b"hello fallback").decode("ascii")
+        reply_parts = [
+            [
+                {
+                    "type": "file",
+                    "data": {
+                        "name": "fallback.txt",
+                        "mime_type": "text/plain",
+                        "base64": file_base64,
+                    },
+                },
+            ]
+        ]
+        plugin, _ = build_plugin(tmp_path, reply_parts=reply_parts, idle_timeout=0.5)
+        await plugin.on_load()
+        try:
+            assert plugin._helpers is not None
+            plugin._helpers._upload_files_paths = [Path("UploadFiles.exe")]
+
+            async def fake_upload(files: List[Path]) -> tuple[bool, str]:
+                del files
+                return False, "helper failed"
+
+            monkeypatch.setattr(plugin._helpers, "upload_files", fake_upload)
+            _, body = await asyncio.to_thread(_post_json, plugin._bound_port, _group_payload())
+
+            message = body["choices"][0]["message"]
+            assert message["files"][0]["file_url"]["url"].startswith("data:text/plain;base64,")
+        finally:
+            await plugin.on_unload()
+
+    asyncio.run(scenario())
+
+
+def test_file_ref_resolves_mai_file_blob(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        file_ref = "0123456789abcdef0123456789abcdef"
+        blob_dir = tmp_path / "files"
+        blob_dir.mkdir()
+        (blob_dir / f"{file_ref}.blob").write_bytes(b"blob content")
+        reply_parts = [
+            [
+                {
+                    "type": "file",
+                    "data": {
+                        "name": "from-ref.txt",
+                        "mime_type": "text/plain",
+                        "file_ref": file_ref,
+                    },
+                },
+            ]
+        ]
+        plugin, _ = build_plugin(tmp_path, reply_parts=reply_parts, idle_timeout=0.5)
+        await plugin.on_load()
+        try:
+            _, body = await asyncio.to_thread(_post_json, plugin._bound_port, _group_payload())
+
+            message = body["choices"][0]["message"]
+            assert message["files"][0]["file_url"]["url"].startswith("data:text/plain;base64,")
+        finally:
+            await plugin.on_unload()
+
+    asyncio.run(scenario())
+
+
+def test_get_chat_name_controls_group_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        plugin, gateway = build_plugin(tmp_path)
+        await plugin.on_load()
+        try:
+            assert plugin._helpers is not None
+            monkeypatch.setattr(plugin._helpers, "get_chat_name", lambda: "测试群 (8)")
+
+            status, _ = await asyncio.to_thread(_post_json, plugin._bound_port, _group_payload())
+
+            assert status == 200
+            group_info = gateway.messages[0]["message_info"]["group_info"]
+            expected_id = "qqpilot_group_" + hashlib.sha256("测试群".casefold().encode("utf-8")).hexdigest()[:16]
+            assert group_info["group_id"] == expected_id
+            assert group_info["group_name"] == "测试群"
         finally:
             await plugin.on_unload()
 

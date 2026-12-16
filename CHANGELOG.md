@@ -1,5 +1,29 @@
 # Changelog
 
+## 3.1.0
+
+### 适配新版 QQPilot 与 MaiBot
+
+- 按 QQPilot ChatCompletion 附件协议补齐 `images`、`audios`、`files`，SSE 也会返回三类附件。
+- 移除 `save_to_disk`、`ImagePath` 等旧图片持久化和删除策略；回复图片只通过响应字段返回。
+- 新增 `UploadFiles` 辅助程序调用，支持 `url`、`base64`、本地路径和 MaiBot `file_ref`；失败时自动回退到 `files` 字段。
+- 适配 MaiBot 1.4.x 文件服务：网关只提供 `file_ref` 时，从实例 `data/files` 的 blob 取文件，可用 `file_blob_dir` 覆盖目录。
+- 支持出站 `voice` / `audio` / `record` 消息段，转换为 `audios` 附件。
+- 新增 `get_chat_name` / `get_chat_name2`（Windows 与 Linux-Next 包装器）读取聊天标题，按标题稳定归类群聊；失败时仍用历史消息归类。
+- 完全重复的请求在调用 OCR 前直接返回空回复。
+- 新增 `/health` 中的辅助程序可用状态。
+
+### 配置迁移
+
+- 新增 `[helper]`、`[attachment]`；`max_reply_*` 从 `[image]` 移到 `[attachment]`，并增加音频、文件上限与 `file_blob_dir`。
+- 旧 `[image]` 的持久化字段不再生效。
+- 配置版本更新为 `3.1.0`。
+
+### 验证
+
+- 单元与集成测试共 35 个，全部通过。
+- 新增 `tests/e2e/mock_openai_server.py` 模拟 LLM：返回合法的 `reply` 工具调用与固定回复文本，可用于验证真实 MaiBot 的 Planner、replyer、出站网关和本插件全链路。
+
 ## 2.3.0
 
 ### 主要功能

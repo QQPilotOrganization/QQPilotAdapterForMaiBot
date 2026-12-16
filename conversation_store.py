@@ -11,12 +11,15 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import hashlib
+import re
 import sqlite3
 import threading
 import time
 import uuid
 
 from .protocol import InboundMessage
+
+_MEMBER_COUNT_RE = re.compile(r"\s*[\(（]\s*(\d+)\s*[\)）]\s*$")
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,23 @@ class Conversation:
     conversation_id: str
     kind: str
     title: str
+
+
+def split_chat_name(raw: str) -> Tuple[str, Optional[int]]:
+    """拆分聊天标题与末尾的成员数。
+
+    QQ 群标题常以 ``(53)`` / ``（53）`` 结尾。人数会变化，因此会话 ID 只使用
+    去掉人数后的标题；人数本身用于判断群聊。
+    """
+
+    text = " ".join((raw or "").strip().split())
+    if not text:
+        return "", None
+    match = _MEMBER_COUNT_RE.search(text)
+    if match is None:
+        return text, None
+    title = text[: match.start()].strip()
+    return (title or text), int(match.group(1))
 
 
 class ConversationStore:
@@ -94,11 +114,24 @@ class ConversationStore:
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
-    def resolve(self, messages: Sequence[InboundMessage]) -> Conversation:
-        """找出现有会话，找不到时创建新会话。"""
+    def resolve(
+        self,
+        messages: Sequence[InboundMessage],
+        *,
+        chat_name: Optional[str] = None,
+    ) -> Conversation:
+        """找出现有会话，找不到时创建新会话。
+
+        ``chat_name`` 是 get_chat_name / get_chat_name2 的 OCR 结果。它优先于
+        历史归类；为空或调用失败时回退到消息重叠与参与者重合。
+        """
 
         if not messages:
             raise ValueError("messages 不能为空")
+
+        clean_name, member_count = split_chat_name(chat_name or "")
+        if clean_name:
+            return self._resolve_by_chat_name(messages, clean_name, member_count)
 
         usernames = {message.username.strip().casefold() for message in messages if message.username.strip()}
         if self.single_user_as_private and len(usernames) == 1:
@@ -150,21 +183,55 @@ class ConversationStore:
             conn.commit()
             return conversation
 
-    def _ensure_private(self, message: InboundMessage) -> Conversation:
+    def _resolve_by_chat_name(
+        self,
+        messages: Sequence[InboundMessage],
+        title: str,
+        member_count: Optional[int],
+    ) -> Conversation:
+        """按 OCR 标题稳定归类同一聊天。"""
+
+        usernames = {message.username.strip().casefold() for message in messages if message.username.strip()}
+        if member_count is not None or len(usernames) > 1 or not self.single_user_as_private:
+            kind = "group"
+        else:
+            kind = "private"
+
+        if kind == "private":
+            # 私聊仍使用用户名派生 ID，OCR 成功或失败时保持同一会话。
+            return self._ensure_private(messages[0], title=title)
+
+        digest = hashlib.sha256(title.casefold().encode("utf-8")).hexdigest()[:16]
+        conversation_id = f"qqpilot_group_{digest}"
+        now = int(time.time())
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO conversations (conversation_id, kind, title, created_at, updated_at) "
+                "VALUES (?, 'group', ?, ?, ?) "
+                "ON CONFLICT(conversation_id) DO UPDATE SET "
+                "title = excluded.title, updated_at = excluded.updated_at",
+                (conversation_id, title, now, now),
+            )
+            conversation = Conversation(conversation_id=conversation_id, kind="group", title=title)
+            self._touch(conn, conversation, messages, now)
+            conn.commit()
+            return conversation
+
+    def _ensure_private(self, message: InboundMessage, *, title: Optional[str] = None) -> Conversation:
         """按用户名生成稳定的私聊会话。"""
 
         normalized = message.username.strip().casefold()
         digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
         conversation_id = f"qqpilot_private_{digest}"
         now = int(time.time())
-        title = message.display_username
+        conversation_title = title or message.display_username
 
         with self._lock, closing(self._connect()) as conn:
             conn.execute(
                 "INSERT INTO conversations (conversation_id, kind, title, created_at, updated_at) "
                 "VALUES (?, 'private', ?, ?, ?) "
                 "ON CONFLICT(conversation_id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at",
-                (conversation_id, title, now, now),
+                (conversation_id, conversation_title, now, now),
             )
             conn.execute(
                 "INSERT INTO conversation_users (conversation_id, user_id, username, last_seen) "
@@ -174,7 +241,7 @@ class ConversationStore:
                 (conversation_id, message.user_id, message.display_username, now),
             )
             conn.commit()
-        return Conversation(conversation_id=conversation_id, kind="private", title=title)
+        return Conversation(conversation_id=conversation_id, kind="private", title=conversation_title)
 
     @staticmethod
     def _build_group_title(messages: Sequence[InboundMessage]) -> str:

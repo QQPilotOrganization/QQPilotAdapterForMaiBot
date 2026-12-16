@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Sequence
 
-from QQPilotAdapter.conversation_store import ConversationStore
+from QQPilotAdapter.conversation_store import ConversationStore, split_chat_name
 from QQPilotAdapter.protocol import (
     InboundMessage,
     message_fingerprint,
@@ -115,3 +115,52 @@ def test_global_fingerprints_survive_conversation_changes(tmp_path: Path) -> Non
     store.record_messages(conversation.conversation_id, [message])
 
     assert message.fingerprint in store.known_fingerprints_global([message.fingerprint])
+
+
+def test_split_chat_name_extracts_member_count() -> None:
+    assert split_chat_name("测试群 (53)") == ("测试群", 53)
+    assert split_chat_name("测试群（9）") == ("测试群", 9)
+    assert split_chat_name("Alice") == ("Alice", None)
+    assert split_chat_name("  ") == ("", None)
+
+
+def test_chat_name_keeps_same_group_when_member_count_changes(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    history = [
+        make_message("Alice", "大家好", "2026-10-17 10:00"),
+        make_message("Bob", "你好", "2026-10-17 10:01"),
+    ]
+
+    first = store.resolve(history, chat_name="测试群 (8)")
+    second = store.resolve(
+        [*history, make_message("Alice", "新消息", "2026-10-17 10:02")],
+        chat_name="测试群（9）",
+    )
+
+    assert first.kind == "group"
+    assert first.title == "测试群"
+    assert second.conversation_id == first.conversation_id
+
+
+def test_chat_name_private_conversation_keeps_username_id(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    message = make_message("Alice", "你好")
+
+    by_history = store.resolve([message])
+    by_name = store.resolve([message], chat_name="Alice")
+
+    assert by_name.kind == "private"
+    assert by_name.conversation_id == by_history.conversation_id
+
+
+def test_chat_name_groups_are_distinct(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    history = [
+        make_message("Alice", "大家好", "2026-10-17 10:00"),
+        make_message("Bob", "你好", "2026-10-17 10:01"),
+    ]
+
+    first = store.resolve(history, chat_name="测试群 A")
+    second = store.resolve(history, chat_name="测试群 B")
+
+    assert first.conversation_id != second.conversation_id
