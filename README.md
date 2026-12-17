@@ -16,6 +16,10 @@
 ## 安装
 
 1. 将整个目录放到 `MaiBot/plugins/QQPilotAdapter/`（目录名保持不变）。
+或者
+![alt text](image-4.png)
+选择`QQPilotAdapterForMaibot.zip`
+    >可以使用`ToZip.exe`生成.
 2. 确认 MaiBot 运行环境有 `maibot-plugin-sdk` 与 `Pillow`；当前 `_manifest.json` 支持 MaiBot 1.3.x–1.4.x、SDK 2.10+。
 3. 启动 MaiBot，确认日志出现：
    ```text
