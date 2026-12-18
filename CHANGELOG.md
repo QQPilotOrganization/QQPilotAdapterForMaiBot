@@ -24,6 +24,11 @@
 - 单元与集成测试共 35 个，全部通过。
 - 新增 `tests/e2e/mock_openai_server.py` 模拟 LLM：返回合法的 `reply` 工具调用与固定回复文本，可用于验证真实 MaiBot 的 Planner、replyer、出站网关和本插件全链路。
 
+### 打包
+
+- 移除失败的旧子模块配置，改用 `Self-Compression-Executable` 子模块重新打包。
+- 新增 `QQPilotAdapter.SCX` 清单，生成并保留 `QQPilotAdapter.exe`；运行它可生成 `QQPilotAdapter.zip`。
+
 ## 2.3.0
 
 ### 主要功能

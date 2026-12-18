@@ -16,10 +16,10 @@
 ## 安装
 
 1. 将整个目录放到 `MaiBot/plugins/QQPilotAdapter/`（目录名保持不变）。
-或者
-![alt text](image-4.png)
-选择`QQPilotAdapterForMaibot.zip`
-    >可以使用`ToZip.exe`生成.
+   或者运行仓库根目录下的 `QQPilotAdapter.exe`，它会在当前目录生成 `QQPilotAdapter.zip`，然后在 MaiBot 的插件管理界面中选择该压缩包安装。
+
+   ![alt text](image-4.png)
+
 2. 确认 MaiBot 运行环境有 `maibot-plugin-sdk` 与 `Pillow`；当前 `_manifest.json` 支持 MaiBot 1.3.x–1.4.x、SDK 2.10+。
 3. 启动 MaiBot，确认日志出现：
    ```text
@@ -32,6 +32,20 @@
    ```
 
    `model` 可任意填写，插件会原样回显。若设置了 `server.auth_token`，QQPilot 的 `api_key` 必须填写相同值。
+
+## 重新打包
+
+仓库已包含 `Self-Compression-Executable` 子模块、打包清单 `QQPilotAdapter.SCX`，以及生成并保留的 `QQPilotAdapter.exe`、`QQPilotAdapter.zip`。
+
+初始化子模块后，在仓库根目录执行：
+
+```powershell
+git submodule update --init Self-Compression-Executable
+.\Self-Compression-Executable\SCX.exe .\QQPilotAdapter.SCX
+.\QQPilotAdapter.exe
+```
+
+第一条打包命令按 `QQPilotAdapter.SCX` 生成新的 `QQPilotAdapter.exe`；运行该 exe 后会在当前目录生成 `QQPilotAdapter.zip`。若要修改打包内容，编辑 `QQPilotAdapter.SCX` 后重新执行这两条打包命令。
 
 ## 配置
 
