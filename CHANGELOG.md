@@ -1,5 +1,35 @@
 # Changelog
 
+## 3.2.0
+
+### 支持 QQPilot 的 WebSocket 模式
+
+- 新增 `[websocket]` 配置段：适配器可作为客户端连接 QQPilot 的 WebSocket 服务器
+  （QQPilot 把 `server_url` 设为 `websocket` 后启动，默认 `ws://127.0.0.1:8765`）。
+- 接收 QQPilot 主动推送的 `NewMessage`，去重、归类会话后注入 MaiBot，
+  并把回复通过 `SendMessage` 发回，支持文本、图片、音频与文件。
+- 聊天标题直接取自推送里的 `chatName`，不再需要 `get_chat_name` 的 OCR 截图。
+- 按 `ownByMySelf` 忽略自己发出的消息，避免自问自答（可用 `skip_own_messages` 关闭）。
+- 断线自动重连：按 `reconnect_min_sec` 起指数退避，重连期间的消息会补发。
+- 新增 `websockets`（>=13）依赖声明；依赖缺失时插件给出提示，HTTP 模式不受影响。
+- 新增 `ws_protocol.py`（协议纯函数）与 `websocket_client.py`（异步客户端）。
+
+### 与 HTTP 模式共存
+
+- 两种模式可以同时开启：HTTP 仍监听 `[server] port`，WebSocket 另外建立客户端连接。
+- WebSocket 模式不使用 `UploadFiles`：文件、音频、图片都放进 `SendMessage` 的对应字段，
+  由 QQPilot 自己发送（`UploadFiles` 只会发给 QQ 当前打开的聊天）。
+- MaiBot 每产出一段回复就立刻发一次 `SendMessage`，多段回复会变成多条 QQ 消息，
+  等价于 HTTP 模式下的 `[[NEXT]]` 分隔。
+
+### 其他
+
+- `InboundMessage` 增加 `own_by_myself` 字段。
+- `/health` 增加 `websocket` 段（状态、地址、是否已连接、待处理聊天数）。
+- 版本号更新为 `3.2.0`（`_manifest.json`、`config.toml`、`config_version`）。
+- 单元与集成测试共 52 个，全部通过；新增 WebSocket 协议单元测试与
+  用真实 WebSocket 服务器模拟 QQPilot 的端到端集成测试。
+
 ## 3.1.0
 
 ### 适配新版 QQPilot 与 MaiBot

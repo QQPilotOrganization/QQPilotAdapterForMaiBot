@@ -19,3 +19,5 @@ plugin.py|plugin.py
 protocol.py|protocol.py
 README.md|README.md
 uuidutil.py|uuidutil.py
+websocket_client.py|websocket_client.py
+ws_protocol.py|ws_protocol.py

@@ -1,13 +1,28 @@
+# QQPilot 适配器配置
+#
+# [websocket] 开启后，适配器作为客户端连接 QQPilot 的 WebSocket 服务器
+# （QQPilot 需把 server_url 设为 websocket，端口由 config.ini 的 websocket_port 决定）。
+
 [plugin]
 enabled = true
 account_id = "qqpilot"
-config_version = "3.1.1"
+config_version = "3.2.0"
 
 [server]
 host = "127.0.0.1"
 port = 7749
 auth_token = ""
 max_body_mb = 32
+
+[websocket]
+enabled = false
+url = "ws://127.0.0.1:8765"
+connect_timeout_sec = 10.0
+request_timeout_sec = 30.0
+reconnect_min_sec = 2.0
+reconnect_max_sec = 30.0
+max_concurrent_chats = 4
+skip_own_messages = true
 
 [reply]
 total_timeout_sec = 120.0

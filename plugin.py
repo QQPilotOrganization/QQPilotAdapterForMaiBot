@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -51,9 +53,25 @@ from .protocol import (
     message_fingerprint,
     parse_chat_request,
 )
+from .websocket_client import (
+    WEBSOCKETS_AVAILABLE,
+    QQPilotWebSocketClient,
+    WebSocketError,
+)
+from .ws_protocol import (
+    build_get_chat_names,
+    build_outgoing_message,
+    build_send_message,
+    new_message_to_inbound,
+    response_is_ok,
+    response_reason,
+)
 
 GATEWAY_NAME = "qqpilot_gateway"
-PLUGIN_VERSION = "3.1.0"
+PLUGIN_VERSION = "3.2.0"
+
+TRANSPORT_HTTP = "http"
+TRANSPORT_WEBSOCKET = "websocket"
 LOGGER_NAME = "plugin.com.na2cr2o7.qqpilot"
 
 
@@ -74,7 +92,7 @@ class PluginSectionConfig(PluginConfigBase):
         json_schema_extra={"label": "账号标识", "order": 1},
     )
     config_version: str = Field(
-        default="3.1.0",
+        default="3.2.0",
         description="当前配置结构版本。",
         json_schema_extra={"label": "配置版本", "order": 99, "hidden": True, "disabled": True},
     )
@@ -112,11 +130,72 @@ class ServerConfig(PluginConfigBase):
     )
 
 
+class WebSocketConfig(PluginConfigBase):
+    """QQPilot WebSocket 模式配置。"""
+
+    __ui_label__ = "WebSocket 模式"
+    __ui_order__ = 2
+
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "启用后适配器作为客户端连接 QQPilot 的 WebSocket 服务器，"
+            "接收 QQPilot 主动推送的新消息，并把 MaiBot 的回复通过 SendMessage 发回。"
+        ),
+        json_schema_extra={"label": "启用 WebSocket 模式", "order": 0},
+    )
+    url: str = Field(
+        default="ws://127.0.0.1:8765",
+        description="QQPilot 的 WebSocket 地址；端口由 QQPilot config.ini 的 websocket_port 决定。",
+        json_schema_extra={"label": "WebSocket 地址", "order": 1},
+    )
+    connect_timeout_sec: float = Field(
+        default=10.0,
+        ge=1.0,
+        le=120.0,
+        description="建立连接允许的最长等待时间。",
+        json_schema_extra={"label": "连接超时 (秒)", "order": 2},
+    )
+    request_timeout_sec: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=300.0,
+        description="发送请求后等待 QQPilot 响应的最长时间。",
+        json_schema_extra={"label": "请求超时 (秒)", "order": 3},
+    )
+    reconnect_min_sec: float = Field(
+        default=2.0,
+        ge=0.5,
+        le=60.0,
+        description="断线后第一次重连的等待时间，之后按指数退避递增。",
+        json_schema_extra={"label": "重连间隔下限 (秒)", "order": 4},
+    )
+    reconnect_max_sec: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=600.0,
+        description="重连等待时间的上限。",
+        json_schema_extra={"label": "重连间隔上限 (秒)", "order": 5},
+    )
+    max_concurrent_chats: int = Field(
+        default=4,
+        ge=1,
+        le=32,
+        description="同时处理多少个聊天的推送。",
+        json_schema_extra={"label": "并发聊天数", "order": 6},
+    )
+    skip_own_messages: bool = Field(
+        default=True,
+        description="QQPilot 推送里由本账号发出的消息不再注入 MaiBot，避免自问自答。",
+        json_schema_extra={"label": "忽略自己的消息", "order": 7},
+    )
+
+
 class ReplyConfig(PluginConfigBase):
     """等待回复的时序配置。"""
 
     __ui_label__ = "回复等待"
-    __ui_order__ = 2
+    __ui_order__ = 3
 
     total_timeout_sec: float = Field(
         default=120.0,
@@ -138,7 +217,7 @@ class HelperConfig(PluginConfigBase):
     """QQPilot 可选辅助程序配置。"""
 
     __ui_label__ = "QQPilot 辅助程序"
-    __ui_order__ = 3
+    __ui_order__ = 4
 
     qqpilot_dir: str = Field(
         default="",
@@ -171,7 +250,7 @@ class AttachmentConfig(PluginConfigBase):
     """ChatCompletion 响应中的附件数量限制。"""
 
     __ui_label__ = "回复附件"
-    __ui_order__ = 4
+    __ui_order__ = 5
 
     max_reply_images: int = Field(
         default=9,
@@ -208,7 +287,7 @@ class ConversationConfig(PluginConfigBase):
     """会话归类配置。"""
 
     __ui_label__ = "会话归类"
-    __ui_order__ = 5
+    __ui_order__ = 6
 
     single_user_as_private: bool = Field(
         default=True,
@@ -242,7 +321,7 @@ class DebugConfig(PluginConfigBase):
     """调试日志配置。"""
 
     __ui_label__ = "调试"
-    __ui_order__ = 6
+    __ui_order__ = 7
 
     log_requests: bool = Field(
         default=False,
@@ -256,6 +335,7 @@ class QQPilotConfig(PluginConfigBase):
 
     plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
+    websocket: WebSocketConfig = Field(default_factory=WebSocketConfig)
     reply: ReplyConfig = Field(default_factory=ReplyConfig)
     helper: HelperConfig = Field(default_factory=HelperConfig)
     attachment: AttachmentConfig = Field(default_factory=AttachmentConfig)
@@ -284,13 +364,26 @@ class OutboundFile:
 
 
 class ReplyCollector:
-    """线程安全地收集一次请求期间 Host 产生的回复。"""
+    """线程安全地收集一次请求期间 Host 产生的回复。
 
-    def __init__(self) -> None:
+    ``transport`` 记录这次请求来自哪种通道：HTTP 的回复写回 ChatCompletion 响应，
+    WebSocket 的回复则通过 ``SendMessage` 发回 QQPilot。
+    ``on_add`` 在每次追加时立刻回调，WebSocket 模式用它把回复即时发出去，
+    不必等到整轮等待结束。
+    """
+
+    def __init__(
+        self,
+        *,
+        transport: str = TRANSPORT_HTTP,
+        on_add: Optional[Callable[["ReplyPiece"], None]] = None,
+    ) -> None:
         self._condition = threading.Condition()
         self._pieces: List[ReplyPiece] = []
         self._closed = False
         self._last_reply_at = 0.0
+        self.transport = transport
+        self._on_add = on_add
 
     def add(
         self,
@@ -307,19 +400,24 @@ class ReplyCollector:
         normalized_files = [file for file in files if file]
         if not normalized_text and not normalized_images and not normalized_audios and not normalized_files:
             return
+        piece = ReplyPiece(
+            text=normalized_text,
+            images=normalized_images,
+            audios=normalized_audios,
+            files=normalized_files,
+        )
         with self._condition:
             if self._closed:
                 return
-            self._pieces.append(
-                ReplyPiece(
-                    text=normalized_text,
-                    images=normalized_images,
-                    audios=normalized_audios,
-                    files=normalized_files,
-                )
-            )
+            self._pieces.append(piece)
             self._last_reply_at = time.monotonic()
             self._condition.notify_all()
+        if self._on_add is not None:
+            try:
+                self._on_add(piece)
+            except Exception:
+                # 出站回调失败不应影响 Host 侧的消息处理。
+                logging.getLogger(LOGGER_NAME).exception("处理出站回复回调失败")
 
     def wait(
         self,
@@ -588,6 +686,13 @@ class QQPilotPlugin(MaiBotPlugin):
         self._bound_host = ""
         self._bound_port = 0
         self._active_network: Optional[Tuple[str, int, str, int]] = None
+        self._ws_client: Optional[QQPilotWebSocketClient] = None
+        self._ws_executor: Optional[ThreadPoolExecutor] = None
+        self._ws_sender_task: Optional[asyncio.Task[None]] = None
+        self._ws_outbound: Optional["asyncio.Queue[Any]"] = None
+        self._ws_backlog: Dict[str, Dict[str, Any]] = {}
+        self._ws_state = "idle"
+        self._active_websocket: Optional[Tuple[Any, ...]] = None
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -599,12 +704,19 @@ class QQPilotPlugin(MaiBotPlugin):
         self._initialize_helpers()
         if self.config.plugin.enabled:
             started = await self._start_server()
-            await self._set_ready(started)
+            websocket_started = await self._start_websocket()
+            await self._set_ready(started or websocket_started)
             if started:
                 self._logger.info(
                     "QQPilot 适配器已就绪：在 QQPilot 中填写 http://%s:%s/v1",
                     self._display_host,
                     self._bound_port,
+                )
+            if websocket_started:
+                self._logger.info(
+                    "QQPilot WebSocket 模式已开启：正在连接 %s"
+                    "（QQPilot 需把 server_url 设为 websocket）",
+                    self.config.websocket.url,
                 )
         else:
             self._logger.info("QQPilot 适配器已在配置中禁用，未启动 HTTP 服务")
@@ -619,6 +731,7 @@ class QQPilotPlugin(MaiBotPlugin):
         for collector in collectors:
             collector.close()
 
+        await self._stop_websocket()
         await self._stop_server()
         await self._set_ready(False)
         if self._store is not None:
@@ -627,43 +740,56 @@ class QQPilotPlugin(MaiBotPlugin):
         self._logger.info("QQPilot 适配器已卸载")
 
     async def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
-        """配置热更新：必要时重启 HTTP 服务。"""
+        """配置热更新：必要时重启 HTTP 服务与 WebSocket 客户端。"""
 
         del version
         if scope != "self":
             return
 
         old_network = self._active_network
+        old_websocket = self._websocket_signature()
         self.set_plugin_config(config_data)
         self._initialize_store()
         self._initialize_helpers()
 
         new_network = self._network_signature()
+        new_websocket = self._websocket_signature()
         enabled = self.config.plugin.enabled
         running = self._httpd is not None
 
         if not enabled:
             if running:
                 await self._stop_server()
+            await self._stop_websocket()
             await self._set_ready(False)
             self._logger.info("QQPilot 适配器已禁用")
             return
 
+        started = running
         if running and new_network == old_network:
             self._logger.info("QQPilot 配置已更新，HTTP 监听参数未变化，无需重启服务")
-            await self._set_ready(True)
-            return
+        else:
+            if running:
+                await self._stop_server()
+            started = await self._start_server()
+            if started:
+                self._logger.info(
+                    "QQPilot 适配器已按新配置启动：http://%s:%s/v1",
+                    self._display_host,
+                    self._bound_port,
+                )
 
-        if running:
-            await self._stop_server()
-        started = await self._start_server()
-        await self._set_ready(started)
-        if started:
-            self._logger.info(
-                "QQPilot 适配器已按新配置启动：http://%s:%s/v1",
-                self._display_host,
-                self._bound_port,
-            )
+        websocket_started = self._ws_client is not None
+        if new_websocket != old_websocket:
+            await self._stop_websocket()
+            websocket_started = await self._start_websocket()
+            if websocket_started:
+                self._logger.info(
+                    "QQPilot WebSocket 客户端已按新配置重启：%s",
+                    self.config.websocket.url,
+                )
+
+        await self._set_ready(started or websocket_started)
 
     # ------------------------------------------------------------------ 内部状态
 
@@ -809,6 +935,326 @@ class QQPilotPlugin(MaiBotPlugin):
             httpd.server_close()
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
+
+    # ------------------------------------------------------------------ WebSocket
+
+    def _websocket_signature(self) -> Tuple[Any, ...]:
+        """WebSocket 相关配置指纹，用于判断是否需要重启客户端。"""
+
+        websocket = self.config.websocket
+        return (
+            bool(websocket.enabled),
+            websocket.url.strip(),
+            float(websocket.connect_timeout_sec),
+            float(websocket.request_timeout_sec),
+            float(websocket.reconnect_min_sec),
+            float(websocket.reconnect_max_sec),
+            int(websocket.max_concurrent_chats),
+        )
+
+    async def _start_websocket(self) -> bool:
+        """启动 WebSocket 客户端，返回是否成功启动。"""
+
+        if not self.config.websocket.enabled:
+            return False
+        if self._ws_client is not None:
+            return True
+        if not WEBSOCKETS_AVAILABLE:
+            self.logger.error(
+                "未安装 websockets 依赖，无法启用 WebSocket 模式；"
+                "请在 MaiBot 运行环境执行 pip install websockets 后重新加载插件"
+            )
+            return False
+
+        websocket = self.config.websocket
+        self._ws_executor = ThreadPoolExecutor(
+            max_workers=max(int(websocket.max_concurrent_chats), 1),
+            thread_name_prefix="qqpilot-ws",
+        )
+        self._ws_outbound = asyncio.Queue()
+        client = QQPilotWebSocketClient(
+            websocket.url.strip(),
+            logger=self.logger,
+            on_new_message=self._on_websocket_new_message,
+            on_state_change=self._on_websocket_state,
+            connect_timeout_sec=websocket.connect_timeout_sec,
+            request_timeout_sec=websocket.request_timeout_sec,
+            reconnect_min_sec=websocket.reconnect_min_sec,
+            reconnect_max_sec=websocket.reconnect_max_sec,
+        )
+        self._ws_client = client
+        try:
+            await client.start()
+        except WebSocketError as exc:
+            self.logger.error("启动 QQPilot WebSocket 客户端失败：%s", exc)
+            self._ws_client = None
+            executor, self._ws_executor = self._ws_executor, None
+            if executor is not None:
+                executor.shutdown(wait=False)
+            return False
+        self._ws_sender_task = asyncio.create_task(self._websocket_sender_loop())
+        self._active_websocket = self._websocket_signature()
+        return True
+
+    async def _stop_websocket(self) -> None:
+        """停止 WebSocket 客户端与出站发送任务。"""
+
+        client, self._ws_client = self._ws_client, None
+        if client is not None:
+            await client.stop()
+        task, self._ws_sender_task = self._ws_sender_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        executor, self._ws_executor = self._ws_executor, None
+        if executor is not None:
+            executor.shutdown(wait=False)
+        self._ws_outbound = None
+        self._ws_backlog.clear()
+        self._ws_state = "stopped"
+        self._active_websocket = None
+
+    def _on_websocket_state(self, state: str) -> None:
+        """记录 WebSocket 连接状态。"""
+
+        self._ws_state = state
+        if state == "connected":
+            self.logger.info("已连接 QQPilot WebSocket：%s", self.config.websocket.url)
+            try:
+                asyncio.get_running_loop().create_task(self._report_websocket_chats())
+            except RuntimeError:
+                pass
+        elif state == "reconnecting":
+            self.logger.warning(
+                "QQPilot WebSocket 已断开，正在尝试重连：%s",
+                self.config.websocket.url,
+            )
+
+    async def _report_websocket_chats(self) -> None:
+        """连接成功后列出 QQPilot 侧能看到的聊天，便于排查。"""
+
+        client = self._ws_client
+        if client is None:
+            return
+        try:
+            response = await client.request(
+                build_get_chat_names(),
+                timeout=self.config.websocket.request_timeout_sec,
+            )
+        except WebSocketError as exc:
+            self.logger.debug("获取 QQPilot 聊天列表失败：%s", exc)
+            return
+        names = response.get("chatNames")
+        if isinstance(names, list):
+            preview = "、".join(str(name) for name in names[:10])
+            self.logger.info("QQPilot 当前可见 %s 个聊天：%s", len(names), preview)
+
+    def _on_websocket_new_message(self, payload: Dict[str, Any]) -> None:
+        """收到 QQPilot 的推送；交给工作线程处理，避免阻塞连接读取。"""
+
+        executor = self._ws_executor
+        if executor is None:
+            return
+        try:
+            executor.submit(self._process_websocket_payload, payload)
+        except RuntimeError:
+            self.logger.debug("WebSocket 工作线程池已关闭，忽略本次推送")
+
+    def _process_websocket_payload(self, payload: Dict[str, Any]) -> None:
+        """解析一次推送（工作线程）。"""
+
+        try:
+            chat_name, messages = new_message_to_inbound(payload)
+            if not messages:
+                return
+            self._process_websocket_messages(chat_name, messages)
+        except Exception:
+            self.logger.exception("处理 QQPilot WebSocket 推送失败")
+
+    def _process_websocket_messages(
+        self,
+        chat_name: str,
+        messages: Sequence[InboundMessage],
+    ) -> None:
+        """去重、归类会话，并把新消息交给 Host。"""
+
+        if self._store is None or not self._ready:
+            return
+
+        # 与 HTTP 模式一致：先分出普通图片与表情包，再按最终媒体集合算指纹。
+        self._classify_inbound_media(messages)
+
+        fingerprints = [message.fingerprint for message in messages]
+        # QQPilot 不去重，同一份上下文会被反复推送，先做全局指纹去重。
+        known = self._store.known_fingerprints_global(fingerprints)
+        fresh = [message for message in messages if message.fingerprint not in known]
+        if not fresh:
+            if self.config.debug.log_requests:
+                self.logger.debug("WebSocket 推送没有新消息，已全部去重")
+            return
+
+        # chatName 就是会话列表里的标题，比 OCR 更稳定，也省掉一次截图。
+        conversation = self._store.resolve(fresh, chat_name=chat_name)
+        known.update(self._store.known_fingerprints(conversation.conversation_id, fingerprints))
+        fresh = [message for message in fresh if message.fingerprint not in known]
+        if not fresh:
+            return
+
+        with self._collectors_lock:
+            if conversation.conversation_id in self._collectors:
+                # 同一会话正在处理上一轮：先攒着，等那一轮结束后接着处理。
+                backlog = self._ws_backlog.setdefault(
+                    conversation.conversation_id,
+                    {"chat_name": chat_name, "messages": []},
+                )
+                backlog["messages"].extend(fresh)
+                return
+
+        self._run_websocket_round(conversation, chat_name, fresh)
+
+    def _run_websocket_round(
+        self,
+        conversation: Conversation,
+        chat_name: str,
+        messages: Sequence[InboundMessage],
+    ) -> None:
+        """处理一轮 WebSocket 消息：注入 Host、等待回复，回复由发送任务发回。"""
+
+        if self._store is None:
+            return
+        counters = {"images": 0, "audios": 0, "files": 0}
+        collector = ReplyCollector(
+            transport=TRANSPORT_WEBSOCKET,
+            on_add=self._make_websocket_reply_sender(chat_name, counters),
+        )
+        with self._collectors_lock:
+            if conversation.conversation_id in self._collectors:
+                backlog = self._ws_backlog.setdefault(
+                    conversation.conversation_id,
+                    {"chat_name": chat_name, "messages": []},
+                )
+                backlog["messages"].extend(messages)
+                return
+            self._collectors[conversation.conversation_id] = collector
+
+        injected = 0
+        try:
+            # 先记账再注入：私聊的回复要靠参与者记录反查会话，
+            # 若 MaiBot 在记账完成前就回复，回复会找不到归属。
+            # 自己的消息也要记账，否则 QQPilot 每次推送都会重复命中。
+            self._store.record_messages(conversation.conversation_id, messages)
+            for message in messages:
+                if message.own_by_myself and self.config.websocket.skip_own_messages:
+                    continue
+                try:
+                    self._route_inbound(message, conversation)
+                except RequestError as exc:
+                    self.logger.warning("WebSocket 消息注入失败：%s", exc.message)
+                    continue
+                injected += 1
+            if injected == 0:
+                return
+            collector.wait(
+                self.config.reply.total_timeout_sec,
+                self.config.reply.idle_timeout_sec,
+            )
+        except Exception:
+            self.logger.exception("处理 WebSocket 消息时发生异常")
+        finally:
+            with self._collectors_lock:
+                self._collectors.pop(conversation.conversation_id, None)
+                backlog = self._ws_backlog.pop(conversation.conversation_id, None)
+            if backlog is not None:
+                executor = self._ws_executor
+                if executor is not None:
+                    try:
+                        executor.submit(
+                            self._process_websocket_messages,
+                            str(backlog.get("chat_name") or chat_name),
+                            list(backlog.get("messages") or []),
+                        )
+                    except RuntimeError:
+                        pass
+
+    def _make_websocket_reply_sender(
+        self,
+        chat_name: str,
+        counters: Dict[str, int],
+    ) -> Callable[[ReplyPiece], None]:
+        """构造出站回调：把每段回复排进队列，由事件循环上的发送任务发出。"""
+
+        loop = self._loop
+
+        def send(piece: ReplyPiece) -> None:
+            outbound = self._ws_outbound
+            if loop is None or outbound is None:
+                return
+            try:
+                loop.call_soon_threadsafe(outbound.put_nowait, (chat_name, piece, counters))
+            except RuntimeError:
+                # 事件循环已经关闭，回复无处可发。
+                pass
+
+        return send
+
+    def _build_websocket_reply(
+        self,
+        piece: ReplyPiece,
+        counters: Dict[str, int],
+    ) -> Optional[Dict[str, Any]]:
+        """按附件上限裁剪一段回复，返回 SendMessage 的单条消息。"""
+
+        images = list(piece.images)
+        audios = list(piece.audios)
+        files = list(piece.files)
+        for label, values, limit in (
+            ("images", images, self.config.attachment.max_reply_images),
+            ("audios", audios, self.config.attachment.max_reply_audios),
+            ("files", files, self.config.attachment.max_reply_files),
+        ):
+            if limit <= 0:
+                continue
+            remaining = limit - counters.get(label, 0)
+            if remaining <= 0:
+                values.clear()
+                continue
+            if len(values) > remaining:
+                del values[remaining:]
+            counters[label] = counters.get(label, 0) + len(values)
+
+        if not (piece.text or images or audios or files):
+            return None
+        return build_outgoing_message(piece.text, images, audios, files)
+
+    async def _websocket_sender_loop(self) -> None:
+        """把排队的回复通过 WebSocket 的 SendMessage 发回 QQPilot。"""
+
+        outbound = self._ws_outbound
+        if outbound is None:
+            return
+        while True:
+            item = await outbound.get()
+            if item is None:
+                break
+            chat_name, piece, counters = item
+            message = self._build_websocket_reply(piece, counters)
+            if message is None:
+                continue
+            client = self._ws_client
+            if client is None:
+                continue
+            payload = build_send_message(chat_name, [message])
+            try:
+                response = await client.request(
+                    payload,
+                    timeout=self.config.websocket.request_timeout_sec,
+                )
+            except WebSocketError as exc:
+                self.logger.warning("通过 WebSocket 发送回复失败：%s", exc)
+                continue
+            if not response_is_ok(response):
+                self.logger.warning("QQPilot 拒绝了这条回复：%s", response_reason(response))
 
     # ------------------------------------------------------------------ 入站
 
@@ -1064,7 +1510,9 @@ class QQPilotPlugin(MaiBotPlugin):
             }
 
         remaining_files = files
-        if files:
+        # WebSocket 模式下文件走 SendMessage 的 files 字段：UploadFiles 只会发给
+        # QQ 当前打开的聊天，而 WebSocket 模式的会话由 QQPilot 自己调度。
+        if files and collector.transport != TRANSPORT_WEBSOCKET:
             try:
                 remaining_files = await self._upload_outbound_files(files)
             except Exception:
@@ -1410,6 +1858,13 @@ class QQPilotPlugin(MaiBotPlugin):
             "gateway": GATEWAY_NAME,
             "listen": {"host": self._bound_host, "port": self._bound_port},
             "active_requests": len(self._collectors),
+            "websocket": {
+                "enabled": bool(self.config.websocket.enabled),
+                "state": self._ws_state,
+                "url": self.config.websocket.url,
+                "connected": bool(self._ws_client is not None and self._ws_client.connected),
+                "pending_chats": len(self._ws_backlog),
+            },
             "store": stats,
             "helpers": helpers,
         }

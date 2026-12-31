@@ -66,6 +66,8 @@ class InboundMessage:
     emojis: List[str] = field(default_factory=list)
     fingerprint: str = ""
     user_id: str = ""
+    # WebSocket 模式下 QQPilot 会标注消息是否由本账号发出；自己的消息不再回灌给 Host。
+    own_by_myself: bool = False
 
     @property
     def display_username(self) -> str:
