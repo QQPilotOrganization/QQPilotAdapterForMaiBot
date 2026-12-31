@@ -2,7 +2,7 @@
 
 把 [QQPilot](https://github.com/QQPilotOrganization/QQPilot) / QQPilotLinux-Next 的 OpenAI ChatCompletion 请求接入 [MaiBot](https://docs.mai-mai.org/) 的第三方适配器。
 
-当前版本：**3.2.0**。适配 MaiBot 1.4.x（实测 1.4.11 / SDK 2.24.0）与 QQPilot 新版附件协议。
+当前版本：**3.3.0**。适配 MaiBot 1.4.x（实测 1.4.11 / SDK 2.24.0）与 QQPilot 新版附件协议。
 
 ## 功能
 
@@ -69,6 +69,26 @@ QQPilot 的 WebSocket 模式下不再调用 LLM 自动回复，而是启动一�
 
 4. 日志出现 `已连接 QQPilot WebSocket` 即表示接通。
 
+### 鉴权
+
+QQPilot 设置了 `api_key` 时，WebSocket API 会开启鉴权：
+
+- 每个请求都要带上 `authorization` 字段，值与 QQPilot 的 `api_key` 相同；
+- 新连接必须先发出一条带鉴权的请求（插件用 `GetChatNames` 做握手），之后才会收到
+  `NewMessage` 推送；鉴权不通过的请求返回 ``{"ok": false, "why": "未验证"}``。
+
+插件把令牌统一加在每个请求上，配置方式：
+
+```toml
+[websocket]
+enabled = true
+auth_token = "你的 api_key"   # 留空时沿用 server.auth_token
+```
+
+> 同一个 QQPilot `api_key` 通常同时用于 HTTP 模式的 Bearer 鉴权，因此
+> `[websocket] auth_token` 留空即可沿用 `[server] auth_token`，只填一次。
+> 令牌不匹配时日志会直接提示「QQPilot 拒绝了鉴权（未验证）」。
+
 ### 与 HTTP 模式的关系
 
 两种模式可以同时开着，插件会分别维护：
@@ -96,6 +116,7 @@ QQPilot 一次只会用其中一种协议，因此不会互相干扰。切换 QQ
 | 配置 | 默认值 | 说明 |
 |---|---|---|
 | `[websocket] enabled` | `false` | 是否启用 WebSocket 模式 |
+| `[websocket] auth_token` | `""` | QQPilot 的 `api_key`；留空时沿用 `server.auth_token` |
 | `[websocket] url` | `ws://127.0.0.1:8765` | QQPilot 的 WebSocket 地址 |
 | `[websocket] connect_timeout_sec` | `10.0` | 建连超时 |
 | `[websocket] request_timeout_sec` | `30.0` | 等待 QQPilot 响应的超时 |
@@ -115,7 +136,7 @@ QQPilot 一次只会用其中一种协议，因此不会互相干扰。切换 QQ
 [plugin]
 enabled = true
 account_id = "qqpilot"
-config_version = "3.2.0"
+config_version = "3.3.0"
 
 [server]
 host = "127.0.0.1"
@@ -125,6 +146,7 @@ max_body_mb = 32
 
 [websocket]
 enabled = false
+auth_token = ""
 url = "ws://127.0.0.1:8765"
 connect_timeout_sec = 10.0
 request_timeout_sec = 30.0
@@ -250,6 +272,7 @@ MaiBot 1.4.x 的消息网关在文件消息段里通常只提供 `file_ref`，�
 - 群聊被拆成多个会话：检查 `get_chat_name` 是否稳定返回相同标题；必要时关闭 `use_get_chat_name` 改走历史归类。WebSocket 模式直接使用 `NewMessage` 自带的 `chatName`，不受此项影响。
 - 文件没有发出：确认 `UploadFiles.exe` 与配置目录正确、QQ 窗口可操作，并查看日志中的回退提示。
 - WebSocket 连不上：确认 QQPilot 的 `server_url = websocket`、`websocket_port` 与插件的 `[websocket] url` 一致，并且 QQPilot 已启用无障碍树（否则 QQPilot 会直接退出）。
+- WebSocket 提示「拒绝了鉴权（未验证）」：QQPilot 设置了 `api_key`，但插件没填对。把同一个值填到 `[websocket] auth_token`（或 `[server] auth_token`）即可。
 - WebSocket 收到消息但没有回复：查看日志里的「通过 WebSocket 发送回复失败」与「QQPilot 拒绝了这条回复」，后者会带上 QQPilot 返回的 `why`（例如「不存在的群聊」）。
 
 ## 测试

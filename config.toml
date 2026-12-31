@@ -6,7 +6,7 @@
 [plugin]
 enabled = true
 account_id = "qqpilot"
-config_version = "3.2.0"
+config_version = "3.3.0"
 
 [server]
 host = "127.0.0.1"
@@ -16,6 +16,8 @@ max_body_mb = 32
 
 [websocket]
 enabled = false
+# QQPilot 的 api_key；留空时沿用上面的 server.auth_token
+auth_token = ""
 url = "ws://127.0.0.1:8765"
 connect_timeout_sec = 10.0
 request_timeout_sec = 30.0

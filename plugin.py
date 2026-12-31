@@ -62,13 +62,14 @@ from .ws_protocol import (
     build_get_chat_names,
     build_outgoing_message,
     build_send_message,
+    is_auth_failure,
     new_message_to_inbound,
     response_is_ok,
     response_reason,
 )
 
 GATEWAY_NAME = "qqpilot_gateway"
-PLUGIN_VERSION = "3.2.0"
+PLUGIN_VERSION = "3.3.0"
 
 TRANSPORT_HTTP = "http"
 TRANSPORT_WEBSOCKET = "websocket"
@@ -92,7 +93,7 @@ class PluginSectionConfig(PluginConfigBase):
         json_schema_extra={"label": "账号标识", "order": 1},
     )
     config_version: str = Field(
-        default="3.2.0",
+        default="3.3.0",
         description="当前配置结构版本。",
         json_schema_extra={"label": "配置版本", "order": 99, "hidden": True, "disabled": True},
     )
@@ -144,50 +145,59 @@ class WebSocketConfig(PluginConfigBase):
         ),
         json_schema_extra={"label": "启用 WebSocket 模式", "order": 0},
     )
+    auth_token: str = Field(
+        default="",
+        description=(
+            "QQPilot 的 api_key。QQPilot 设置了 api_key 时，所有 WebSocket 请求都要带上"
+            "相同的 authorization 字段，且连接后要先发一条这样的请求完成鉴权；"
+            "留空时沿用 server.auth_token。"
+        ),
+        json_schema_extra={"label": "访问令牌", "order": 1},
+    )
     url: str = Field(
         default="ws://127.0.0.1:8765",
         description="QQPilot 的 WebSocket 地址；端口由 QQPilot config.ini 的 websocket_port 决定。",
-        json_schema_extra={"label": "WebSocket 地址", "order": 1},
+        json_schema_extra={"label": "WebSocket 地址", "order": 2},
     )
     connect_timeout_sec: float = Field(
         default=10.0,
         ge=1.0,
         le=120.0,
         description="建立连接允许的最长等待时间。",
-        json_schema_extra={"label": "连接超时 (秒)", "order": 2},
+        json_schema_extra={"label": "连接超时 (秒)", "order": 3},
     )
     request_timeout_sec: float = Field(
         default=30.0,
         ge=1.0,
         le=300.0,
         description="发送请求后等待 QQPilot 响应的最长时间。",
-        json_schema_extra={"label": "请求超时 (秒)", "order": 3},
+        json_schema_extra={"label": "请求超时 (秒)", "order": 4},
     )
     reconnect_min_sec: float = Field(
         default=2.0,
         ge=0.5,
         le=60.0,
         description="断线后第一次重连的等待时间，之后按指数退避递增。",
-        json_schema_extra={"label": "重连间隔下限 (秒)", "order": 4},
+        json_schema_extra={"label": "重连间隔下限 (秒)", "order": 5},
     )
     reconnect_max_sec: float = Field(
         default=30.0,
         ge=1.0,
         le=600.0,
         description="重连等待时间的上限。",
-        json_schema_extra={"label": "重连间隔上限 (秒)", "order": 5},
+        json_schema_extra={"label": "重连间隔上限 (秒)", "order": 6},
     )
     max_concurrent_chats: int = Field(
         default=4,
         ge=1,
         le=32,
         description="同时处理多少个聊天的推送。",
-        json_schema_extra={"label": "并发聊天数", "order": 6},
+        json_schema_extra={"label": "并发聊天数", "order": 7},
     )
     skip_own_messages: bool = Field(
         default=True,
         description="QQPilot 推送里由本账号发出的消息不再注入 MaiBot，避免自问自答。",
-        json_schema_extra={"label": "忽略自己的消息", "order": 7},
+        json_schema_extra={"label": "忽略自己的消息", "order": 8},
     )
 
 
@@ -938,12 +948,25 @@ class QQPilotPlugin(MaiBotPlugin):
 
     # ------------------------------------------------------------------ WebSocket
 
+    def _websocket_auth_token(self) -> str:
+        """WebSocket 鉴权令牌。
+
+        优先用 ``[websocket] auth_token``；留空时沿用 ``[server] auth_token``，
+        这样同一个 QQPilot api_key 只需要填一次。
+        """
+
+        token = self.config.websocket.auth_token.strip()
+        if token:
+            return token
+        return self.config.server.auth_token.strip()
+
     def _websocket_signature(self) -> Tuple[Any, ...]:
         """WebSocket 相关配置指纹，用于判断是否需要重启客户端。"""
 
         websocket = self.config.websocket
         return (
             bool(websocket.enabled),
+            self._websocket_auth_token(),
             websocket.url.strip(),
             float(websocket.connect_timeout_sec),
             float(websocket.request_timeout_sec),
@@ -977,6 +1000,7 @@ class QQPilotPlugin(MaiBotPlugin):
             logger=self.logger,
             on_new_message=self._on_websocket_new_message,
             on_state_change=self._on_websocket_state,
+            auth_token=self._websocket_auth_token(),
             connect_timeout_sec=websocket.connect_timeout_sec,
             request_timeout_sec=websocket.request_timeout_sec,
             reconnect_min_sec=websocket.reconnect_min_sec,
@@ -1020,7 +1044,18 @@ class QQPilotPlugin(MaiBotPlugin):
 
         self._ws_state = state
         if state == "connected":
-            self.logger.info("已连接 QQPilot WebSocket：%s", self.config.websocket.url)
+            token = self._websocket_auth_token()
+            if token:
+                self.logger.info(
+                    "已连接 QQPilot WebSocket：%s（已启用鉴权）",
+                    self.config.websocket.url,
+                )
+            else:
+                self.logger.info(
+                    "已连接 QQPilot WebSocket：%s"
+                    "（未配置令牌，若 QQPilot 设置了 api_key 请填写 [websocket] auth_token）",
+                    self.config.websocket.url,
+                )
             try:
                 asyncio.get_running_loop().create_task(self._report_websocket_chats())
             except RuntimeError:
@@ -1031,8 +1066,22 @@ class QQPilotPlugin(MaiBotPlugin):
                 self.config.websocket.url,
             )
 
+    def _log_websocket_auth_failure(self, context: str) -> None:
+        """鉴权失败时给出可操作的提示。"""
+
+        self.logger.error(
+            "%s：QQPilot 拒绝了鉴权（未验证）。"
+            "请把 QQPilot 的 api_key 填到插件配置的 [websocket] auth_token"
+            "（留空时沿用 [server] auth_token）。",
+            context,
+        )
+
     async def _report_websocket_chats(self) -> None:
-        """连接成功后列出 QQPilot 侧能看到的聊天，便于排查。"""
+        """连接成功后列出 QQPilot 侧能看到的聊天，便于排查。
+
+        这条请求同时充当鉴权握手：QQPilot 要求新连接先发一条带 ``authorization`` 的
+        请求，之后才会向这个连接推送 ``NewMessage``。
+        """
 
         client = self._ws_client
         if client is None:
@@ -1044,6 +1093,9 @@ class QQPilotPlugin(MaiBotPlugin):
             )
         except WebSocketError as exc:
             self.logger.debug("获取 QQPilot 聊天列表失败：%s", exc)
+            return
+        if is_auth_failure(response):
+            self._log_websocket_auth_failure("WebSocket 鉴权失败")
             return
         names = response.get("chatNames")
         if isinstance(names, list):
@@ -1252,6 +1304,9 @@ class QQPilotPlugin(MaiBotPlugin):
                 )
             except WebSocketError as exc:
                 self.logger.warning("通过 WebSocket 发送回复失败：%s", exc)
+                continue
+            if is_auth_failure(response):
+                self._log_websocket_auth_failure("WebSocket 发送回复被拒绝")
                 continue
             if not response_is_ok(response):
                 self.logger.warning("QQPilot 拒绝了这条回复：%s", response_reason(response))

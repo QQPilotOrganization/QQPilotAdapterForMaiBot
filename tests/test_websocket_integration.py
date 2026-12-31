@@ -85,9 +85,15 @@ class FakeGateway:
 
 
 class FakeQQPilotServer:
-    """模拟 QQPilot 的 WebSocket 服务器。"""
+    """模拟 QQPilot 的 WebSocket 服务器。
 
-    def __init__(self) -> None:
+    对齐上游的鉴权行为：设置了 ``required_api_key`` 时，缺少或写错
+    ``authorization`` 的请求一律回 ``{"ok": false, "why": "未验证"}``，
+    并且鉴权通过之前不会推送 ``NewMessage``。
+    """
+
+    def __init__(self, required_api_key: str = "") -> None:
+        self.required_api_key = required_api_key
         self.received: List[Dict[str, Any]] = []
         self.connections: List[Any] = []
         self.initial_pushes: List[Dict[str, Any]] = []
@@ -106,14 +112,25 @@ class FakeQQPilotServer:
         for connection in list(self.connections):
             await connection.send(json.dumps(payload, ensure_ascii=False))
 
+    async def _send_pushes(self, websocket: Any) -> None:
+        for payload in self.initial_pushes:
+            await websocket.send(json.dumps(payload, ensure_ascii=False))
+
     async def _handler(self, websocket: Any) -> None:
         self.connections.append(websocket)
+        authorized = not self.required_api_key
         try:
-            for payload in self.initial_pushes:
-                await websocket.send(json.dumps(payload, ensure_ascii=False))
+            if authorized:
+                await self._send_pushes(websocket)
             async for raw in websocket:
                 payload = json.loads(raw)
                 self.received.append(payload)
+                if self.required_api_key and payload.get("authorization") != self.required_api_key:
+                    await websocket.send(json.dumps({"ok": False, "why": "未验证"}))
+                    continue
+                if not authorized:
+                    authorized = True
+                    await self._send_pushes(websocket)
                 await websocket.send(json.dumps({"ok": True}))
         except Exception:  # pragma: no cover - 连接被关闭时正常退出
             pass
@@ -128,16 +145,24 @@ def build_plugin(
     auto_reply: bool = True,
     reply_parts: Optional[List[List[Dict[str, Any]]]] = None,
     skip_own_messages: bool = True,
+    auth_token: str = "",
+    server_auth_token: str = "",
 ) -> tuple[QQPilotPlugin, FakeGateway]:
     plugin = QQPilotPlugin()
     gateway = FakeGateway(plugin, auto_reply=auto_reply, reply_parts=reply_parts)
     plugin.set_plugin_config(
         {
-            "plugin": {"enabled": True, "account_id": "test", "config_version": "3.2.0"},
-            "server": {"host": "127.0.0.1", "port": 0, "auth_token": "", "max_body_mb": 8},
+            "plugin": {"enabled": True, "account_id": "test", "config_version": "3.3.0"},
+            "server": {
+                "host": "127.0.0.1",
+                "port": 0,
+                "auth_token": server_auth_token,
+                "max_body_mb": 8,
+            },
             "websocket": {
                 "enabled": True,
                 "url": url,
+                "auth_token": auth_token,
                 "connect_timeout_sec": 5.0,
                 "request_timeout_sec": 5.0,
                 "reconnect_min_sec": 0.5,
@@ -347,12 +372,81 @@ def test_websocket_get_chat_names_request_is_answered(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+
+
+def test_websocket_auth_token_is_attached_to_every_request(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        server = FakeQQPilotServer(required_api_key="secret")
+        server.initial_pushes = [_new_message("测试群 (8)", "Alice", "大家好")]
+        port = await server.start()
+        plugin, gateway = build_plugin(tmp_path, f"ws://127.0.0.1:{port}", auth_token="secret")
+        await plugin.on_load()
+        try:
+            sent = await wait_until(lambda: _send_messages(server) or None)
+            assert sent is not None, "没有收到 SendMessage"
+            assert sent[0]["messages"][0]["content"] == "你好呀"
+            assert len(gateway.messages) == 1
+
+            # 每一个请求都要带 authorization，包括握手用的 GetChatNames 与 SendMessage。
+            assert server.received
+            for payload in server.received:
+                assert payload.get("authorization") == "secret"
+        finally:
+            await plugin.on_unload()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_websocket_wrong_auth_token_is_rejected(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        server = FakeQQPilotServer(required_api_key="secret")
+        server.initial_pushes = [_new_message("测试群 (8)", "Alice", "大家好")]
+        port = await server.start()
+        plugin, gateway = build_plugin(tmp_path, f"ws://127.0.0.1:{port}", auth_token="wrong")
+        await plugin.on_load()
+        try:
+            await asyncio.sleep(1.0)
+            # 鉴权没过：服务端既不推送也不处理请求。
+            assert gateway.messages == []
+            assert _send_messages(server) == []
+            assert server.received
+            assert all(item.get("authorization") == "wrong" for item in server.received)
+        finally:
+            await plugin.on_unload()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_websocket_auth_token_falls_back_to_server_token(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        server = FakeQQPilotServer(required_api_key="shared")
+        server.initial_pushes = [_new_message("测试群 (8)", "Alice", "大家好")]
+        port = await server.start()
+        plugin, _ = build_plugin(
+            tmp_path,
+            f"ws://127.0.0.1:{port}",
+            auth_token="",
+            server_auth_token="shared",
+        )
+        await plugin.on_load()
+        try:
+            sent = await wait_until(lambda: _send_messages(server) or None)
+            assert sent is not None
+            assert all(item.get("authorization") == "shared" for item in server.received)
+        finally:
+            await plugin.on_unload()
+            await server.stop()
+
+    asyncio.run(scenario())
+
 def test_websocket_disabled_keeps_http_mode_only(tmp_path: Path) -> None:
     async def scenario() -> None:
         plugin, _ = build_plugin(tmp_path, "ws://127.0.0.1:1", reply_timeout=1.0)
         disabled = plugin.get_plugin_config_data()
         disabled["websocket"]["enabled"] = False
-        await plugin.on_config_update("self", disabled, "3.2.0")
+        await plugin.on_config_update("self", disabled, "3.3.0")
         try:
             assert plugin._ws_client is None
             assert plugin.is_ready

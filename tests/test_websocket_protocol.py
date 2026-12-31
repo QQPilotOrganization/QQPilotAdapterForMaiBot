@@ -8,11 +8,13 @@ from QQPilotAdapter.ws_protocol import (
     build_outgoing_message,
     build_send_message,
     base64_to_data_url,
+    is_auth_failure,
     message_to_inbound,
     new_message_to_inbound,
     parse_new_message,
     response_is_ok,
     response_reason,
+    with_authorization,
 )
 
 PNG_1X1 = (
@@ -123,6 +125,22 @@ def test_build_outgoing_message_keeps_attachments() -> None:
     assert "audios" not in message
     assert message["files"] == ["data:text/plain;base64,BBB"]
 
+
+def test_with_authorization_adds_token_only_when_present() -> None:
+    assert with_authorization({"operation": "GetChatNames"}) == {"operation": "GetChatNames"}
+    assert with_authorization({"operation": "GetChatNames"}, "") == {"operation": "GetChatNames"}
+    assert with_authorization({"operation": "GetChatNames"}, "  ") == {"operation": "GetChatNames"}
+
+    payload = with_authorization({"operation": "GetChatNames"}, " secret ")
+    assert payload["authorization"] == "secret"
+    assert payload["operation"] == "GetChatNames"
+
+
+def test_is_auth_failure_detects_unverified() -> None:
+    assert is_auth_failure({"ok": False, "why": "未验证"}) is True
+    assert is_auth_failure({"ok": False, "why": "不存在的群聊"}) is False
+    assert is_auth_failure({"ok": True}) is False
+    assert is_auth_failure({}) is False
 
 def test_response_helpers() -> None:
     assert response_is_ok({"ok": True}) is True

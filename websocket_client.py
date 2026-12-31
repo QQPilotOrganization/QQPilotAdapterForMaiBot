@@ -4,6 +4,10 @@ QQPilot 在 ``server_url = websocket`` 时会启动一个 WebSocket 服务器，
 聊天消息以 ``NewMessage`` 主动推给客户端，并接受 ``GetChatNames`` /
 ``GetMessages`` / ``SendMessage`` 请求。
 
+**鉴权**：QQPilot 设置了 ``api_key`` 时，每个请求都必须带上相同的
+``authorization`` 字段；并且新连接要先发出这样一条请求完成鉴权，之后才会收到
+``NewMessage`` 推送。令牌由本客户端统一持有并附加到每个请求上，调用方无需关心。
+
 **协议没有请求 ID**：响应与推送共用同一条连接。因此这里采用「同一时刻只允许
 一个请求在途」的串行策略把响应和请求一一对应；``NewMessage`` 走独立分支，
 不会被误当成响应。断线时用哨兵值唤醒等待中的请求，避免一直等到超时。
@@ -19,6 +23,8 @@ import contextlib
 import json
 import logging
 from typing import Any, Callable, Dict, Optional
+
+from .ws_protocol import with_authorization
 
 try:  # websockets >= 13 的 asyncio 实现
     from websockets.asyncio.client import connect as _ws_connect
@@ -64,6 +70,7 @@ class QQPilotWebSocketClient:
         logger: logging.Logger,
         on_new_message: Callable[[Dict[str, Any]], None],
         on_state_change: Optional[Callable[[str], None]] = None,
+        auth_token: str = "",
         connect_timeout_sec: float = 10.0,
         request_timeout_sec: float = 30.0,
         reconnect_min_sec: float = 2.0,
@@ -74,6 +81,7 @@ class QQPilotWebSocketClient:
         self._logger = logger
         self._on_new_message = on_new_message
         self._on_state_change = on_state_change
+        self._auth_token = (auth_token or "").strip()
         self._connect_timeout_sec = max(float(connect_timeout_sec), 1.0)
         self._request_timeout_sec = max(float(request_timeout_sec), 1.0)
         self._reconnect_min_sec = max(float(reconnect_min_sec), 0.5)
@@ -237,7 +245,9 @@ class QQPilotWebSocketClient:
             while not responses.empty():
                 with contextlib.suppress(asyncio.QueueEmpty):
                     responses.get_nowait()
-            await socket.send(json.dumps(payload, ensure_ascii=False))
+            # 每个请求都带上鉴权字段：QQPilot 设置了 api_key 时缺一个都会被拒绝。
+            body = with_authorization(payload, self._auth_token)
+            await socket.send(json.dumps(body, ensure_ascii=False))
             try:
                 response = await asyncio.wait_for(responses.get(), wait)
             except asyncio.TimeoutError as exc:

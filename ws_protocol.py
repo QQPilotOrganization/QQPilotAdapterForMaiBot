@@ -29,9 +29,30 @@ OPERATION_GET_CHAT_NAMES = "GetChatNames"
 OPERATION_GET_MESSAGES = "GetMessages"
 OPERATION_SEND_MESSAGE = "SendMessage"
 
+#: QQPilot 在鉴权失败时返回的 ``why``。
+AUTH_FAILED_REASON = "未验证"
+
+
+def with_authorization(payload: Dict[str, Any], auth_token: str = "") -> Dict[str, Any]:
+    """给请求带上 ``authorization`` 字段。
+
+    QQPilot 1.5.21+ 的 WebSocket API：设置了 ``api_key`` 时，每个请求都必须带上
+    相同的 ``authorization`` 值，否则返回 ``{"ok": false, "why": "未验证"}``。
+    没有设置 ``api_key`` 时不需要这个字段。
+    """
+
+    token = (auth_token or "").strip()
+    if not token:
+        return payload
+    return {**payload, "authorization": token}
+
 
 def build_get_chat_names() -> Dict[str, Any]:
-    """构造获取全部聊天名称的请求。"""
+    """构造获取全部聊天名称的请求。
+
+    鉴权握手也用它：QQPilot 要求新连接先发一条带 ``authorization`` 的请求，
+    之后才会向这个连接推送 ``NewMessage``。
+    """
 
     return {"operation": OPERATION_GET_CHAT_NAMES}
 
@@ -184,3 +205,13 @@ def response_reason(response: Dict[str, Any]) -> str:
     if isinstance(reason, str) and reason.strip():
         return reason.strip()
     return "未知错误"
+
+
+def is_auth_failure(response: Dict[str, Any]) -> bool:
+    """判断响应是否是「未验证」。"""
+
+    if not isinstance(response, dict):
+        return False
+    if response.get("ok") is not False:
+        return False
+    return str(response.get("why") or "").strip() == AUTH_FAILED_REASON

@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.3.0
+
+### 对齐 QQPilot WebSocket API 鉴权（Malachite API v1.0.1）
+
+- QQPilot 的 WebSocket API 新增鉴权：设置 `api_key` 后，每个请求都要带
+  `authorization` 字段，且新连接必须先发出一条带鉴权的请求完成握手，
+  之后才会收到 `NewMessage` 推送；未鉴权的请求返回 ``{"ok": false, "why": "未验证"}``。
+- 新增 `[websocket] auth_token` 配置，值为 QQPilot 的 `api_key`；
+  留空时沿用 `[server] auth_token`，同一个 api_key 只需填一次。
+- 令牌由 WebSocket 客户端统一持有并附加到**每个**请求上（握手、`GetMessages`、
+  `SendMessage`），调用方无需逐处传递，也不会漏发。
+- 鉴权失败时日志直接给出可操作提示：把 QQPilot 的 api_key 填到
+  `[websocket] auth_token`（或 `[server] auth_token`）。
+- 断线重连后会自动重新握手鉴权。
+- 未设置 `api_key` 的 QQPilot 不受影响：不带 `authorization` 字段即可，
+  与旧版 Linux-Next 行为一致。
+
+### 其他
+
+- 版本号更新为 `3.3.0`（`_manifest.json`、`config.toml`、`config_version`）。
+- 单元与集成测试共 57 个，全部通过；新增鉴权握手、令牌回退与鉴权失败的测试。
+
 ## 3.2.0
 
 ### 支持 QQPilot 的 WebSocket 模式
