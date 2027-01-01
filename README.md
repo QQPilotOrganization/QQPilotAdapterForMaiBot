@@ -2,7 +2,7 @@
 
 把 [QQPilot](https://github.com/QQPilotOrganization/QQPilot) / QQPilotLinux-Next 的 OpenAI ChatCompletion 请求接入 [MaiBot](https://docs.mai-mai.org/) 的第三方适配器。
 
-当前版本：**3.4.0**。适配 MaiBot 1.3.x–1.5.x（实测 1.5.0 / SDK 2.24.0）与 QQPilot 新版附件协议。
+当前版本：**3.5.0**。适配 MaiBot 1.3.x–1.5.x（实测 1.5.0 / SDK 2.24.0）与 QQPilot 新版附件协议。
 
 ## 功能
 
@@ -112,6 +112,10 @@ QQPilot 一次只会用其中一种协议，因此不会互相干扰。切换 QQ
   聊天），文件、音频、图片都放进 `SendMessage` 的对应字段由 QQPilot 自己发送。
 - **回复即时发出**：MaiBot 每产出一段回复就立刻发一次 `SendMessage`，不必等整轮等待结束；
   多段回复会变成多条 QQ 消息，等价于 HTTP 模式下的 `[[NEXT]]` 分隔。
+- **回复不依赖等待中的请求**：WebSocket 是双向通道，插件记住会话与聊天标题的
+  对应关系，MaiBot 的回复随时到达都直接推回对应会话，不会因为那一轮已经结束被丢弃。
+- **表情包按图片发送**：MaiBot 的表情包作为图片放进 `SendMessage` 的 `image` 字段，
+  正文里不会再出现「[表情包: 描述]」这类占位文本。
 - **断线自动重连**：连接断开后按 `reconnect_min_sec` 起指数退避重连，重连期间的消息会补发。
 
 ### WebSocket 相关配置
@@ -139,7 +143,7 @@ QQPilot 一次只会用其中一种协议，因此不会互相干扰。切换 QQ
 [plugin]
 enabled = true
 account_id = "qqpilot"
-config_version = "3.4.0"
+config_version = "3.5.0"
 
 [server]
 host = "127.0.0.1"

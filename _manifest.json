@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "com.na2cr2o7.qqpilot",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "name": "QQPilot 适配器",
   "description": "把 QQPilot 的 OpenAI ChatCompletion 请求接入 MaiBot，支持文本、图片、表情包、音频、文件、OCR 聊天名称、UploadFiles、消息去重，并支持 QQPilot 的 WebSocket 模式。",
   "author": {

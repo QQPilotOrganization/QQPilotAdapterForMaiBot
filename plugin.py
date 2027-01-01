@@ -35,6 +35,8 @@ from maibot_sdk import Field, MaiBotPlugin, MessageGateway, PluginConfigBase
 from .conversation_store import Conversation, ConversationStore
 from .helpers import HelperRunner
 from .media import (
+    detect_attachment_mime,
+    detect_image_mime,
     mime_from_name,
     parse_data_url,
     resolve_attachment_extension,
@@ -69,7 +71,7 @@ from .ws_protocol import (
 )
 
 GATEWAY_NAME = "qqpilot_gateway"
-PLUGIN_VERSION = "3.4.0"
+PLUGIN_VERSION = "3.5.0"
 
 TRANSPORT_HTTP = "http"
 TRANSPORT_WEBSOCKET = "websocket"
@@ -93,7 +95,7 @@ class PluginSectionConfig(PluginConfigBase):
         json_schema_extra={"label": "账号标识", "order": 1},
     )
     config_version: str = Field(
-        default="3.4.0",
+        default="3.5.0",
         description="当前配置结构版本。",
         json_schema_extra={"label": "配置版本", "order": 99, "hidden": True, "disabled": True},
     )
@@ -701,6 +703,8 @@ class QQPilotPlugin(MaiBotPlugin):
         self._ws_sender_task: Optional[asyncio.Task[None]] = None
         self._ws_outbound: Optional["asyncio.Queue[Any]"] = None
         self._ws_backlog: Dict[str, Dict[str, Any]] = {}
+        self._ws_chats: Dict[str, str] = {}
+        self._ws_chats_lock = threading.Lock()
         self._ws_state = "idle"
         self._active_websocket: Optional[Tuple[Any, ...]] = None
 
@@ -740,6 +744,9 @@ class QQPilotPlugin(MaiBotPlugin):
             self._collectors.clear()
         for collector in collectors:
             collector.close()
+
+        with self._ws_chats_lock:
+            self._ws_chats.clear()
 
         await self._stop_websocket()
         await self._stop_server()
@@ -1148,6 +1155,9 @@ class QQPilotPlugin(MaiBotPlugin):
 
         # chatName 就是会话列表里的标题，比 OCR 更稳定，也省掉一次截图。
         conversation = self._store.resolve(fresh, chat_name=chat_name)
+        # 记住会话与聊天标题的对应关系：WebSocket 是双向通道，
+        # MaiBot 的回复随时可能到达，不能只依赖「等待中的请求」。
+        self._remember_websocket_chat(conversation.conversation_id, chat_name)
         known.update(self._store.known_fingerprints(conversation.conversation_id, fingerprints))
         fresh = [message for message in fresh if message.fingerprint not in known]
         if not fresh:
@@ -1556,18 +1566,23 @@ class QQPilotPlugin(MaiBotPlugin):
 
         conversation_id = self._outbound_conversation_id(message)
         collector = self._pick_collector(conversation_id)
+        websocket_chat = ""
         if collector is None:
-            self.logger.warning("收到 MaiBot 回复但当前没有等待中的 QQPilot 请求，已丢弃")
-            return {
-                "success": True,
-                "external_message_id": None,
-                "metadata": {"dropped": True, "reason": "no_active_request"},
-            }
+            # WebSocket 是双向通道：没有等待中的请求也要把回复推回对应会话。
+            websocket_chat = self._websocket_chat_for(conversation_id, message) or ""
+            if not websocket_chat:
+                self.logger.warning("收到 MaiBot 回复但当前没有等待中的 QQPilot 请求，已丢弃")
+                return {
+                    "success": True,
+                    "external_message_id": None,
+                    "metadata": {"dropped": True, "reason": "no_active_request"},
+                }
 
         remaining_files = files
         # WebSocket 模式下文件走 SendMessage 的 files 字段：UploadFiles 只会发给
         # QQ 当前打开的聊天，而 WebSocket 模式的会话由 QQPilot 自己调度。
-        if files and collector.transport != TRANSPORT_WEBSOCKET:
+        is_websocket = collector is None or collector.transport == TRANSPORT_WEBSOCKET
+        if files and not is_websocket:
             try:
                 remaining_files = await self._upload_outbound_files(files)
             except Exception:
@@ -1579,12 +1594,15 @@ class QQPilotPlugin(MaiBotPlugin):
             if skipped:
                 self.logger.warning("有 %s 个文件既未上传成功，也没有可回退的 URL/base64，已跳过", skipped)
 
-        collector.add(text, images, audios, file_urls)
         external_id = f"qqpilot-reply-{uuid.uuid4().hex[:16]}"
+        if collector is not None:
+            collector.add(text, images, audios, file_urls)
+        else:
+            self._enqueue_websocket_reply(websocket_chat, text, images, audios, file_urls)
         if self.config.debug.log_requests:
             self.logger.info(
                 "投递回复到会话 %s：文本 %s 字，图片 %s 张，音频 %s 条，待返回文件 %s 个",
-                conversation_id or "<fallback>",
+                conversation_id or websocket_chat or "<fallback>",
                 len(text),
                 len(images),
                 len(audios),
@@ -1602,6 +1620,8 @@ class QQPilotPlugin(MaiBotPlugin):
         images: List[str] = []
         audios: List[str] = []
         files: List[OutboundFile] = []
+        media_segments = 0
+        resolved_media = 0
 
         raw_message = message.get("raw_message")
         if isinstance(raw_message, list):
@@ -1622,46 +1642,145 @@ class QQPilotPlugin(MaiBotPlugin):
                         texts.append(f"@{nickname}")
                     continue
                 if segment_type in ("image", "emoji"):
-                    image_url = self._segment_to_data_url(segment, "image/png")
+                    media_segments += 1
+                    image_url = self._segment_to_data_url(segment, "image/png", kind=segment_type)
                     if image_url:
                         images.append(image_url)
+                        resolved_media += 1
                     continue
                 if segment_type in ("voice", "audio", "record"):
-                    audio_url = self._segment_to_data_url(segment, "audio/wav")
+                    media_segments += 1
+                    audio_url = self._segment_to_data_url(segment, "audio/wav", kind="voice")
                     if audio_url:
                         audios.append(audio_url)
+                        resolved_media += 1
                     continue
                 if segment_type == "file":
+                    media_segments += 1
                     file_item = self._extract_outbound_file(segment)
                     if file_item is not None:
                         files.append(file_item)
+                        resolved_media += 1
 
-        if not texts and isinstance(message.get("processed_plain_text"), str):
-            texts.append(message["processed_plain_text"])
+        # 表情包要按图片发出去：MaiBot 的纯文本里只有「[表情包: 描述]」这类占位，
+        # 不能拿它当正文，只有媒体完全取不到内容时才退回纯文本。
+        if not "".join(texts).strip() and (not media_segments or resolved_media == 0):
+            plain_text = message.get("processed_plain_text")
+            if isinstance(plain_text, str):
+                texts.append(plain_text)
+        if media_segments and not resolved_media:
+            self.logger.warning("回复中的 %s 个媒体分段都没有取到内容，已退回纯文本", media_segments)
 
         return "".join(texts).strip(), images, audios, files
 
-    @staticmethod
-    def _segment_to_data_url(segment: Dict[str, Any], default_mime: str) -> str:
-        """把二进制消息段转换成 QQPilot 可读取的 Data URL 或远程 URL。"""
+    def _segment_to_data_url(
+        self,
+        segment: Dict[str, Any],
+        default_mime: str,
+        *,
+        kind: str = "image",
+    ) -> str:
+        """把二进制消息段转换成 QQPilot 可读取的 Data URL 或远程 URL。
+
+        MaiBot 的出站分段里，二进制可能放在 binary_data_base64，也可能直接放在
+        data（裸 base64）；两者都没有时，按分段里的 hash 到 MaiBot 的实例数据
+        目录找回原件，保证表情包仍然按图片发出去。
+        """
 
         encoded = segment.get("binary_data_base64")
         if isinstance(encoded, str) and encoded:
-            try:
-                binary = base64.b64decode(encoded)
-            except Exception:
-                return ""
-            if binary:
-                return to_data_url(binary, default_mime)
+            url = self._base64_to_data_url(encoded, default_mime)
+            if url:
+                return url
 
         data = segment.get("data")
-        if isinstance(data, str) and data.startswith(("data:", "http://", "https://")):
-            return data
+        if isinstance(data, str):
+            if data.startswith(("data:", "http://", "https://")):
+                return data
+            # data 也可能是 MaiBot 的纯文本占位（如「[表情包: 描述]」），
+            # 只有确实像媒体内容时才当二进制用。
+            url = self._base64_to_data_url(data, default_mime, strict=True)
+            if url:
+                return url
         if isinstance(data, dict):
             data_url = data.get("url")
             if isinstance(data_url, str) and data_url.startswith(("data:", "http://", "https://")):
                 return data_url
+
+        media_hash = str(segment.get("hash") or "").strip()
+        if media_hash:
+            path = self._media_file_for_hash(media_hash, kind)
+            if path is not None:
+                try:
+                    binary = path.read_bytes()
+                except OSError:
+                    binary = b""
+                if binary:
+                    return to_data_url(binary, mime_from_name(path.name, default_mime))
         return ""
+
+    @staticmethod
+    def _base64_to_data_url(encoded: str, default_mime: str, *, strict: bool = False) -> str:
+        """把裸 base64 转成 Data URL。
+
+        解码失败时返回空字符串；strict 为真时，还要求解码结果确实像目标媒体
+        （图片/音频的文件头），避免把纯文本占位当成二进制。
+        """
+
+        compact = "".join(encoded.split())
+        if not compact:
+            return ""
+        try:
+            binary = base64.b64decode(compact, validate=True)
+        except Exception:
+            return ""
+        if not binary:
+            return ""
+        mime = default_mime
+        if strict:
+            if default_mime.startswith("image/"):
+                mime = detect_image_mime(binary, fallback="")
+            elif default_mime.startswith("audio/"):
+                mime = detect_attachment_mime(binary, fallback="")
+            else:
+                mime = default_mime
+            if not mime:
+                return ""
+        elif default_mime.startswith("image/"):
+            mime = detect_image_mime(binary, fallback=default_mime)
+        return to_data_url(binary, mime)
+
+    def _instance_media_dir(self) -> Optional[Path]:
+        """定位 MaiBot 实例的数据目录（里面是 emoji/ 与 images/）。"""
+
+        try:
+            data_dir = Path(self.ctx.paths.data_dir)
+        except Exception:
+            return None
+        for candidate in (data_dir, *data_dir.parents):
+            if (candidate / "emoji").is_dir() or (candidate / "images").is_dir():
+                return candidate
+        return None
+
+    def _media_file_for_hash(self, media_hash: str, kind: str) -> Optional[Path]:
+        """按 hash 找回 MaiBot 已落盘的表情包或图片原件。"""
+
+        if not re.fullmatch(r"[0-9a-f]{8,64}", media_hash):
+            return None
+        root = self._instance_media_dir()
+        if root is None:
+            return None
+        folder = root / ("emoji" if kind == "emoji" else "images")
+        if not folder.is_dir():
+            return None
+        try:
+            candidates = sorted(folder.glob(f"{media_hash}.*"))
+        except OSError:
+            return None
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
 
     def _extract_outbound_file(self, segment: Dict[str, Any]) -> Optional[OutboundFile]:
         """解析 MaiBot 文件消息段，兼容 FileComponent 的几种负载写法。"""
@@ -1893,11 +2012,99 @@ class QQPilotPlugin(MaiBotPlugin):
         with self._collectors_lock:
             if conversation_id and conversation_id in self._collectors:
                 return self._collectors[conversation_id]
-            if len(self._collectors) == 1:
-                return next(iter(self._collectors.values()))
+            collectors = list(self._collectors.values())
+            if len(collectors) == 1:
+                collector = collectors[0]
+                # HTTP 请求与 WebSocket 会话同时存在时，别把 WebSocket 的回复
+                # 塞进 HTTP 的等待请求里。
+                if collector.transport == TRANSPORT_HTTP and self._is_websocket_conversation(conversation_id):
+                    return None
+                return collector
             if conversation_id:
                 self.logger.debug("未找到会话 %s 对应的等待请求", conversation_id)
             return None
+
+    def _is_websocket_conversation(self, conversation_id: Optional[str]) -> bool:
+        """判断这个会话是不是由 WebSocket 通道推送进来的。"""
+
+        if not conversation_id:
+            return False
+        with self._ws_chats_lock:
+            return conversation_id in self._ws_chats
+
+    def _remember_websocket_chat(self, conversation_id: str, chat_name: str) -> None:
+        """记住会话与 QQPilot 聊天标题的对应关系。"""
+
+        title = (chat_name or "").strip()
+        if not conversation_id or not title:
+            return
+        with self._ws_chats_lock:
+            self._ws_chats[conversation_id] = title
+
+    def _websocket_chat_for(
+        self,
+        conversation_id: Optional[str],
+        message: Dict[str, Any],
+    ) -> Optional[str]:
+        """找出这条回复该发往的 QQPilot 聊天标题。"""
+
+        with self._ws_chats_lock:
+            if conversation_id:
+                chat_name = self._ws_chats.get(conversation_id)
+                if chat_name:
+                    return chat_name
+            marker = self._message_conversation_marker(message)
+            if marker:
+                chat_name = self._ws_chats.get(marker)
+                if chat_name:
+                    return chat_name
+            if len(self._ws_chats) == 1:
+                # 只有一个 WebSocket 会话时，回复按它发送。
+                return next(iter(self._ws_chats.values()))
+        return None
+
+    @staticmethod
+    def _message_conversation_marker(message: Dict[str, Any]) -> Optional[str]:
+        """读取消息里携带的插件会话标记。"""
+
+        message_info = message.get("message_info")
+        if not isinstance(message_info, dict):
+            return None
+        additional = message_info.get("additional_config")
+        if not isinstance(additional, dict):
+            return None
+        marker = str(additional.get("qqpilot_conversation_id") or "").strip()
+        return marker or None
+
+    def _enqueue_websocket_reply(
+        self,
+        chat_name: str,
+        text: str,
+        images: Sequence[str],
+        audios: Sequence[str],
+        files: Sequence[str],
+    ) -> None:
+        """把回复排进 WebSocket 发送队列，由发送任务用 SendMessage 发回。"""
+
+        outbound = self._ws_outbound
+        if outbound is None:
+            self.logger.warning("WebSocket 未连接，回复无法发回：%s", chat_name)
+            return
+        piece = ReplyPiece(
+            text=text or "",
+            images=list(images),
+            audios=list(audios),
+            files=list(files),
+        )
+        item = (chat_name, piece, {"images": 0, "audios": 0, "files": 0})
+        loop = self._loop
+        try:
+            if loop is not None:
+                loop.call_soon_threadsafe(outbound.put_nowait, item)
+            else:
+                outbound.put_nowait(item)
+        except RuntimeError:
+            self.logger.warning("事件循环已关闭，回复无法发回：%s", chat_name)
 
     # ------------------------------------------------------------------ 健康检查
 
@@ -1918,6 +2125,7 @@ class QQPilotPlugin(MaiBotPlugin):
                 "state": self._ws_state,
                 "url": self.config.websocket.url,
                 "connected": bool(self._ws_client is not None and self._ws_client.connected),
+                "chats": len(self._ws_chats),
                 "pending_chats": len(self._ws_backlog),
             },
             "store": stats,

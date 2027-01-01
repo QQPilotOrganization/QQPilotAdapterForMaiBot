@@ -1,5 +1,28 @@
 # Changelog
 
+## 3.5.0
+
+### WebSocket 模式按双向通道处理回复
+
+- WebSocket 模式不再要求「有等待中的 ChatCompletion 请求」：插件记住每个会话与
+  QQPilot 聊天标题的对应关系，MaiBot 的回复无论什么时候到达，都直接用
+  `SendMessage` 推回对应会话，不会再出现「收到 MaiBot 回复但当前没有等待中的
+  QQPilot 请求，已丢弃」。
+- 回复归属优先按会话 ID 精确匹配；HTTP 请求与 WebSocket 会话同时存在时，
+  不会把 WebSocket 的回复塞进 HTTP 的等待请求。
+
+### 表情包按图片发送
+
+- MaiBot 的出站分段里，表情包/图片/语音的二进制可能放在 `binary_data_base64`，
+  也可能直接放在 `data`（裸 base64）；两者都没有时，按分段里的 `hash` 到
+  MaiBot 实例的 `data/emoji`、`data/images` 找回原件。
+- 媒体回复不再把 MaiBot 纯文本里的「[表情包: 描述]」占位当成正文发出去：
+  表情包作为图片发到 QQ，正文保持为空。
+
+### 其他
+
+- 版本号更新为 `3.5.0`（`_manifest.json`、`config.toml`、`config_version`）。
+
 ## 3.4.0
 
 ### 适配 MaiBot 1.5.0

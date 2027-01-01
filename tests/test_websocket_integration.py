@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -152,7 +153,7 @@ def build_plugin(
     gateway = FakeGateway(plugin, auto_reply=auto_reply, reply_parts=reply_parts)
     plugin.set_plugin_config(
         {
-            "plugin": {"enabled": True, "account_id": "test", "config_version": "3.4.0"},
+            "plugin": {"enabled": True, "account_id": "test", "config_version": "3.5.0"},
             "server": {
                 "host": "127.0.0.1",
                 "port": 0,
@@ -446,11 +447,157 @@ def test_websocket_disabled_keeps_http_mode_only(tmp_path: Path) -> None:
         plugin, _ = build_plugin(tmp_path, "ws://127.0.0.1:1", reply_timeout=1.0)
         disabled = plugin.get_plugin_config_data()
         disabled["websocket"]["enabled"] = False
-        await plugin.on_config_update("self", disabled, "3.4.0")
+        await plugin.on_config_update("self", disabled, "3.5.0")
         try:
             assert plugin._ws_client is None
             assert plugin.is_ready
         finally:
             await plugin.on_unload()
+
+    asyncio.run(scenario())
+
+
+def test_websocket_reply_without_pending_request_is_still_sent(tmp_path: Path) -> None:
+    """WebSocket 是双向通道：没有等待中的请求也要把回复推回会话。"""
+
+    async def scenario() -> None:
+        server = FakeQQPilotServer()
+        server.initial_pushes = [_new_message("测试群 (8)", "Alice", "在吗")]
+        port = await server.start()
+        plugin, gateway = build_plugin(
+            tmp_path,
+            f"ws://127.0.0.1:{port}",
+            reply_timeout=1.0,
+            idle_timeout=0.5,
+            auto_reply=False,
+        )
+        await plugin.on_load()
+        try:
+            assert await wait_until(lambda: gateway.messages or None)
+            # 等这一轮处理完：此时已经没有「等待中的 QQPilot 请求」。
+            await asyncio.sleep(1.6)
+            assert plugin._collectors == {}
+
+            await plugin.send_to_platform(
+                {
+                    "message_info": gateway.messages[0]["message_info"],
+                    "raw_message": [{"type": "text", "data": {"text": "迟到的回复"}}],
+                }
+            )
+            sent = await wait_until(lambda: _send_messages(server) or None)
+            assert sent is not None, "回复没有被发回"
+            assert sent[0]["identifier"] == "测试群 (8)"
+            assert sent[0]["messages"][0]["content"] == "迟到的回复"
+        finally:
+            await plugin.on_unload()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_websocket_emoji_reply_is_sent_as_image(tmp_path: Path) -> None:
+    """表情包要按图片发出去，正文里不能再出现「[表情包: ...]」占位。"""
+
+    async def scenario() -> None:
+        server = FakeQQPilotServer()
+        server.initial_pushes = [_new_message("测试群 (8)", "Alice", "[表情包]")]
+        port = await server.start()
+        plugin, gateway = build_plugin(tmp_path, f"ws://127.0.0.1:{port}", auto_reply=False)
+        await plugin.on_load()
+        try:
+            assert await wait_until(lambda: gateway.messages or None)
+            await plugin.send_to_platform(
+                {
+                    "message_info": gateway.messages[0]["message_info"],
+                    "raw_message": [
+                        {
+                            "type": "emoji",
+                            "data": "[表情包: 哎笑，腹黑得意，做鬼脸，开心]",
+                            "binary_data_base64": PNG_1X1,
+                        }
+                    ],
+                    "processed_plain_text": "[表情包: 哎笑，腹黑得意，做鬼脸，开心]",
+                }
+            )
+            sent = await wait_until(lambda: _send_messages(server) or None)
+            assert sent is not None, "回复没有被发回"
+            message = sent[0]["messages"][0]
+            assert message["content"] == ""
+            assert message["image"][0].startswith("data:image/png;base64,")
+        finally:
+            await plugin.on_unload()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_websocket_emoji_segment_with_raw_base64_is_sent_as_image(tmp_path: Path) -> None:
+    """MaiBot 的 Seg 格式把裸 base64 放在 data 里，也要能取到图片。"""
+
+    async def scenario() -> None:
+        server = FakeQQPilotServer()
+        server.initial_pushes = [_new_message("测试群 (8)", "Alice", "[表情包]")]
+        port = await server.start()
+        plugin, gateway = build_plugin(tmp_path, f"ws://127.0.0.1:{port}", auto_reply=False)
+        await plugin.on_load()
+        try:
+            assert await wait_until(lambda: gateway.messages or None)
+            await plugin.send_to_platform(
+                {
+                    "message_info": gateway.messages[0]["message_info"],
+                    "raw_message": [{"type": "emoji", "data": PNG_1X1}],
+                    "processed_plain_text": "[表情包]",
+                }
+            )
+            sent = await wait_until(lambda: _send_messages(server) or None)
+            assert sent is not None
+            message = sent[0]["messages"][0]
+            assert message["content"] == ""
+            assert message["image"][0].startswith("data:image/png;base64,")
+        finally:
+            await plugin.on_unload()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_websocket_emoji_reply_is_recovered_by_hash(tmp_path: Path) -> None:
+    """分段里只剩 hash 时，从 MaiBot 实例数据目录找回表情包原件。"""
+
+    async def scenario() -> None:
+        emoji_dir = tmp_path / "data" / "emoji"
+        emoji_dir.mkdir(parents=True, exist_ok=True)
+        binary = base64.b64decode(PNG_1X1)
+        digest = hashlib.sha256(binary).hexdigest()
+        (emoji_dir / f"{digest}.png").write_bytes(binary)
+
+        server = FakeQQPilotServer()
+        server.initial_pushes = [_new_message("测试群 (8)", "Alice", "[表情包]")]
+        port = await server.start()
+        plugin, gateway = build_plugin(tmp_path, f"ws://127.0.0.1:{port}", auto_reply=False)
+        await plugin.on_load()
+        try:
+            assert await wait_until(lambda: gateway.messages or None)
+            await plugin.send_to_platform(
+                {
+                    "message_info": gateway.messages[0]["message_info"],
+                    "raw_message": [
+                        {
+                            "type": "emoji",
+                            "data": "[表情包: 哎笑]",
+                            "hash": digest,
+                        }
+                    ],
+                    "processed_plain_text": "[表情包: 哎笑]",
+                }
+            )
+            sent = await wait_until(lambda: _send_messages(server) or None)
+            assert sent is not None
+            message = sent[0]["messages"][0]
+            assert message["content"] == ""
+            assert message["image"][0].startswith("data:image/png;base64,")
+        finally:
+            await plugin.on_unload()
+            await server.stop()
 
     asyncio.run(scenario())
