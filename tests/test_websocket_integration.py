@@ -152,7 +152,7 @@ def build_plugin(
     gateway = FakeGateway(plugin, auto_reply=auto_reply, reply_parts=reply_parts)
     plugin.set_plugin_config(
         {
-            "plugin": {"enabled": True, "account_id": "test", "config_version": "3.3.0"},
+            "plugin": {"enabled": True, "account_id": "test", "config_version": "3.4.0"},
             "server": {
                 "host": "127.0.0.1",
                 "port": 0,
@@ -446,7 +446,7 @@ def test_websocket_disabled_keeps_http_mode_only(tmp_path: Path) -> None:
         plugin, _ = build_plugin(tmp_path, "ws://127.0.0.1:1", reply_timeout=1.0)
         disabled = plugin.get_plugin_config_data()
         disabled["websocket"]["enabled"] = False
-        await plugin.on_config_update("self", disabled, "3.3.0")
+        await plugin.on_config_update("self", disabled, "3.4.0")
         try:
             assert plugin._ws_client is None
             assert plugin.is_ready

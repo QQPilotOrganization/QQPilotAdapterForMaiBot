@@ -1,5 +1,30 @@
 # Changelog
 
+## 3.4.0
+
+### 适配 MaiBot 1.5.0
+
+- `_manifest.json` 的 `host_application` 上限从 `1.4.99` 提到 `1.5.99`：
+  MaiBot 1.5.0 之前会落在「兼容升级窗口」内被**以兼容模式加载**并打出警告，
+  现在改为正常加载。
+- `pillow` 依赖去掉 `<14` 上限：MaiBot 1.5.0 要求 `pillow>=12.3.0`，
+  插件若声明 `<14` 会在主程序将来安装 pillow 14 时被判为依赖冲突而**拒绝加载**。
+- 适配 1.5.0 的实例目录结构：插件目录由 `MaiBot/plugins/` 变为
+  `bots/<实例ID>/plugins/`；README 的安装步骤同步更新。
+- 适配器类型不变：`plugin_type = "adapter"`，1.5.x 由适配器专用的 Supervisor 加载。
+
+### 兼容性核对（1.4.11 → 1.5.0）
+
+- 插件 SDK 仍为 2.24.0，`MessageGateway` 装饰器与 `PluginConfigBase` 接口未变。
+- Host 侧 `host.route_message` / `host.update_message_gateway_state` 两个 RPC
+  方法与参数契约未变，入站注入与出站回填无需改动。
+- 标准消息字典构造（`message_utils`）未变，`group_info` / `user_info` 结构照旧。
+- 文件服务仍提供 `file_ref`，附件发送链路不受影响。
+
+### 其他
+
+- 版本号更新为 `3.4.0`（`_manifest.json`、`config.toml`、`config_version`）。
+
 ## 3.3.0
 
 ### 对齐 QQPilot WebSocket API 鉴权（Malachite API v1.0.1）

@@ -69,7 +69,7 @@ from .ws_protocol import (
 )
 
 GATEWAY_NAME = "qqpilot_gateway"
-PLUGIN_VERSION = "3.3.0"
+PLUGIN_VERSION = "3.4.0"
 
 TRANSPORT_HTTP = "http"
 TRANSPORT_WEBSOCKET = "websocket"
@@ -93,7 +93,7 @@ class PluginSectionConfig(PluginConfigBase):
         json_schema_extra={"label": "账号标识", "order": 1},
     )
     config_version: str = Field(
-        default="3.3.0",
+        default="3.4.0",
         description="当前配置结构版本。",
         json_schema_extra={"label": "配置版本", "order": 99, "hidden": True, "disabled": True},
     )

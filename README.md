@@ -2,7 +2,7 @@
 
 把 [QQPilot](https://github.com/QQPilotOrganization/QQPilot) / QQPilotLinux-Next 的 OpenAI ChatCompletion 请求接入 [MaiBot](https://docs.mai-mai.org/) 的第三方适配器。
 
-当前版本：**3.3.0**。适配 MaiBot 1.4.x（实测 1.4.11 / SDK 2.24.0）与 QQPilot 新版附件协议。
+当前版本：**3.4.0**。适配 MaiBot 1.3.x–1.5.x（实测 1.5.0 / SDK 2.24.0）与 QQPilot 新版附件协议。
 
 ## 功能
 
@@ -16,12 +16,15 @@
 
 ## 安装
 
-1. 将整个目录放到 `MaiBot/plugins/QQPilotAdapter/`（目录名保持不变）。
+1. 将整个目录放到 MaiBot 实例的插件目录下（目录名保持不变）：
+   - MaiBot 1.4.x：`MaiBot/plugins/QQPilotAdapter/`
+   - MaiBot 1.5.x：实例目录改为 `bots/<实例ID>/plugins/QQPilotAdapter/`
    或者运行仓库根目录下的 `QQPilotAdapter.exe`，它会在当前目录生成 `QQPilotAdapter.zip`，然后在 MaiBot 的插件管理界面中选择该压缩包安装。
 
    ![alt text](image-4.png)
 
-2. 确认 MaiBot 运行环境有 `maibot-plugin-sdk` 与 `Pillow`；当前 `_manifest.json` 支持 MaiBot 1.3.x–1.4.x、SDK 2.10+。
+2. 确认 MaiBot 运行环境有 `maibot-plugin-sdk` 与 `Pillow`；当前 `_manifest.json` 支持 MaiBot 1.3.x–1.5.x、SDK 2.10+。
+   插件以 `plugin_type = "adapter"` 声明，1.5.x 会由适配器专用的 Supervisor 加载。
 3. 启动 MaiBot，确认日志出现：
    ```text
    QQPilot 适配器已就绪：在 QQPilot 中填写 http://127.0.0.1:7749/v1
@@ -136,7 +139,7 @@ QQPilot 一次只会用其中一种协议，因此不会互相干扰。切换 QQ
 [plugin]
 enabled = true
 account_id = "qqpilot"
-config_version = "3.3.0"
+config_version = "3.4.0"
 
 [server]
 host = "127.0.0.1"
@@ -212,7 +215,7 @@ log_requests = false
 ### UploadFiles
 
 - 启用后，MaiBot 回复里的文件（`file` 消息段）会直接交给 `UploadFiles` 发送到当前 QQ 聊天，不再放入 ChatCompletion 的 `files` 字段。
-- 支持 MaiBot 文件段的 `url`、`base64`/`base64_data`、本地路径，以及 1.4.x 文件服务的 `file_ref`。
+- 支持 MaiBot 文件段的 `url`、`base64`/`base64_data`、本地路径，以及 1.4.x/1.5.x 文件服务的 `file_ref`。
 - 内联文件会临时写入系统临时目录供上传，调用结束后自动删除；这是上传过程的临时文件，不是旧的“保存回复图片”功能。
 - `UploadFiles` 未配置、超时或退出码非 0 时，文件会回退到 ChatCompletion 的 `files` 字段（Data URL 或远程 URL）。
 - 图片与音频不走 `UploadFiles`，仍由 QQPilot 从 `images` / `audios` 字段读取。
@@ -248,7 +251,7 @@ SSE 模式会在包含正文的 `delta` 中一并返回 `images`、`audios`、`f
 
 ### MaiBot file_ref 的解析
 
-MaiBot 1.4.x 的消息网关在文件消息段里通常只提供 `file_ref`，不提供文件字节。插件会：
+MaiBot 1.4.x/1.5.x 的消息网关在文件消息段里通常只提供 `file_ref`，不提供文件字节。插件会：
 
 1. 默认查找 MaiBot 实例的 `data/files/<file_ref>.blob`；
 2. 校验 `file_ref` 为 32 位十六进制并确认文件位于该目录内；
